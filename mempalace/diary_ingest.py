@@ -225,9 +225,19 @@ def ingest_diaries(
             # ``force`` the state holds no hash that could show a change. A
             # drawer id holds only the date, so a second file for the day or a
             # moved folder collides. That file is skipped, not overwritten, and
-            # the other days still go in.
+            # the other days still go in. A diary is preserved memory (upstream
+            # 1c65c691): every entry text the write overwrites or the rebuild
+            # drops is journaled first, and drawers other producers filed for
+            # the same path stay. A failed journal append is a failed prune.
             try:
-                write_file_drawers(drawers_col, source_file, drawers, prune=full_rebuild)
+                write_file_drawers(
+                    drawers_col,
+                    source_file,
+                    drawers,
+                    prune=full_rebuild,
+                    owner="diary",
+                    palace_path=str(palace_path),
+                )
             except StaleDrawerPurgeFailed as exc:
                 logger.warning("%s", exc)
                 state[state_key] = {**prev_entry, "rebuild_pending": True}

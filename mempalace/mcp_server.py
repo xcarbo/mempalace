@@ -3787,10 +3787,13 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
     Also purges the matching closets (the AAAK index layer) so deleting the
     drawers doesn't strand stale index pointers at the dead source (#1722).
 
-    Defaults to a dry run: it reports the drawer match count, the closet match
-    count, and a small sample so the caller can confirm the blast radius before
-    anything is removed. Pass ``dry_run=False`` to commit the deletion
-    (irreversible).
+    Defaults to a dry run: it reports the drawer match count, how many of
+    those are preserved memory rather than an index of the file
+    (``by_class``, see :mod:`mempalace.retention`), how many journaled
+    revisions the delete would erase (``revision_match_count``), the closet
+    match count, and a small sample so the caller can confirm the blast
+    radius before anything is removed. Pass ``dry_run=False`` to commit the
+    deletion (irreversible). Upstream 1c65c691.
     """
     global _metadata_cache
     if not isinstance(source_file, str) or not source_file.strip():
@@ -3812,6 +3815,14 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
         return {"success": False, "error": str(e)}
 
     match_count = len(metas)
+    # One path can hold a project file's index and conversation, diary or
+    # manual memory filed under the same path; say how much of each the
+    # delete would take.
+    from .retention import retention_class
+
+    by_class = {"preserve": 0, "index_current": 0, "unknown": 0}
+    for meta in metas:
+        by_class[retention_class(_safe_meta(meta)) or "unknown"] += 1
     # Distinct (wing, room) pairs so the caller sees where the hits live.
     sample = []
     seen = set()
@@ -3831,24 +3842,45 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
 
     if dry_run:
         closet_match_count = _purge_source_closets(source_file, commit=False)
+        hint = (
+            "No drawers were deleted. Re-run with dry_run=false to remove "
+            f"these {match_count} drawer(s) and {closet_match_count} index "
+            "entr(y/ies)."
+            if match_count
+            else "No drawers match this source_file."
+        )
+        if by_class["preserve"]:
+            hint += (
+                f" {by_class['preserve']} of them are conversation, diary or manual "
+                "memory, not an index of the file; a re-mine will not bring them back."
+            )
+        from .revisions import count_source_revisions
+
+        try:
+            revision_match_count = count_source_revisions(_config.palace_path, source_file)
+        except OSError:
+            revision_match_count = None
+        if revision_match_count:
+            hint += (
+                f" The delete also erases {revision_match_count} earlier text "
+                "revision(s) recorded for this source."
+            )
         return {
             "success": True,
             "dry_run": True,
             "source_file": source_file,
             "match_count": match_count,
+            "by_class": by_class,
+            "revision_match_count": revision_match_count,
             "closet_match_count": closet_match_count,
             "sample": sample,
-            "hint": (
-                "No drawers were deleted. Re-run with dry_run=false to remove "
-                f"these {match_count} drawer(s) and {closet_match_count} index "
-                "entr(y/ies)."
-                if match_count
-                else "No drawers match this source_file."
-            ),
+            "hint": hint,
         }
 
     if match_count == 0:
-        # Idempotent: deleting an absent source is a no-op, not an error.
+        # Idempotent: deleting an absent source is a no-op, not an error. Its
+        # journaled earlier text can outlive its drawers (deleting one drawer
+        # keeps the re-mine history of its slot), so it still goes here.
         return {
             "success": True,
             "dry_run": False,
@@ -3881,6 +3913,7 @@ def tool_delete_by_source(source_file: str, dry_run: bool = True):
             "dry_run": False,
             "source_file": source_file,
             "deleted": match_count,
+            "by_class": by_class,
             "closets_deleted": closets_deleted,
             **_purge_revisions(source_file=source_file),
         }
@@ -5642,7 +5675,7 @@ TOOLS = {
         "handler": tool_checkpoint,
     },
     "mempalace_delete_drawer": {
-        "description": "Delete a drawer by ID. Irreversible. Its earlier revisions in drawer_revisions.jsonl are removed too; call it again on a deleted drawer's ID to clear any left behind.",
+        "description": "Delete a drawer by ID. Irreversible. Its earlier revisions in drawer_revisions.jsonl are removed too, except text a re-mine journaled for that position, which stays until its source is deleted with mempalace_delete_by_source; call it again on a deleted drawer's ID to clear any left behind.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -5707,7 +5740,7 @@ TOOLS = {
         "handler": tool_mine,
     },
     "mempalace_delete_by_source": {
-        "description": "Bulk-delete every drawer mined from one source_file (exact match). Use to clean up benchmark/test data accidentally mined into a user wing (#1722). Returns a dry-run match count and sample by default; pass dry_run=false to commit. Irreversible; a commit also removes those drawers' earlier revisions.",
+        "description": "Bulk-delete every drawer mined from one source_file (exact match). Use to clean up benchmark/test data accidentally mined into a user wing (#1722). Returns a dry-run match count and sample by default; pass dry_run=false to commit. Irreversible; a commit also removes those drawers' earlier revisions, including the text a re-mine journaled for the source. The dry run counts how many matches are conversation, diary or manual memory (by_class) and how many journaled revisions would go (revision_match_count).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -5784,7 +5817,7 @@ TOOLS = {
         "handler": tool_list_drawers,
     },
     "mempalace_update_drawer": {
-        "description": "Update an existing drawer's content and/or metadata (wing, room). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until delete_drawer or delete_by_source removes it. Pass if_unchanged for a check-and-set write — required practice for singleton drawers (a project's roadmap, the wings-registry) where a blind second writer silently reverts the first.",
+        "description": "Update an existing drawer's content and/or metadata (wing, room). Fetches existing drawer first; returns error if not found. The replaced text is kept verbatim in the palace's drawer_revisions.jsonl until delete_drawer or delete_by_source removes it (re-mine history only by delete_by_source). Pass if_unchanged for a check-and-set write — required practice for singleton drawers (a project's roadmap, the wings-registry) where a blind second writer silently reverts the first.",
         "input_schema": {
             "type": "object",
             "properties": {

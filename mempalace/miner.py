@@ -1528,7 +1528,9 @@ def process_file(
 
     # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and file_already_mined(collection, source_file, check_mtime=True):
+    if not dry_run and file_already_mined(
+        collection, source_file, check_mtime=True, owner="project"
+    ):
         return 0, "general", None
 
     read_result = _read_text_no_follow(filepath, project_path)
@@ -1573,7 +1575,7 @@ def process_file(
     # write and both prune -- creating duplicates or losing data.
     with mine_lock(source_file):
         # Re-check after acquiring lock — another agent may have just finished
-        if file_already_mined(collection, source_file, check_mtime=True):
+        if file_already_mined(collection, source_file, check_mtime=True, owner="project"):
             return 0, room, None
 
         # source_mtime is the mtime paired with the content actually read
@@ -1610,12 +1612,13 @@ def process_file(
             )
             for chunk in chunks
         ]
-        # Every drawer for this path is replaced, whichever miner filed it. A
-        # failed stale-drawer purge skips the closets below: the new drawers
-        # stay marked unfinished, so the next mine sees the file as not mined
-        # and finishes the job (#23).
+        # The project miner's own drawers for this path are replaced; a
+        # conversation, diary or manual drawer filed under the same path stays
+        # (upstream 1c65c691). A failed stale-drawer purge skips the closets
+        # below: the new drawers stay marked unfinished, so the next mine sees
+        # the file as not mined and finishes the job (#23).
         try:
-            drawers_added = write_file_drawers(collection, source_file, drawers)
+            drawers_added = write_file_drawers(collection, source_file, drawers, owner="project")
         except StaleDrawerPurgeFailed as exc:
             print(f"  ! [skip] {filepath.name[:50]:50} {exc}", file=sys.stderr)
             logger.debug("Stale-drawer purge failed for %s", source_file, exc_info=True)

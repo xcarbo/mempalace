@@ -1721,8 +1721,13 @@ def file_already_mined(
     source_file: str,
     check_mtime: bool = False,
     extract_mode: Optional[str] = None,
+    owner: Optional[str] = None,
 ) -> bool:
     """Check if a file has already been filed in the palace.
+
+    ``owner`` (see :mod:`mempalace.retention`, upstream 1c65c691) counts only
+    the drawers that miner filed: a conversation or format drawer stored under
+    the same path is not proof the project miner indexed the file.
 
     Returns False (so the file gets re-mined) when:
       - no drawers exist for this source_file
@@ -1787,6 +1792,8 @@ def file_already_mined(
     # Tracks, per matching (stored_mtime, chunk_total) group, how many
     # drawers have been seen so far toward that chunk_total (#21).
     group_counts: dict = {}
+    if owner is not None:
+        from .retention import owns
     while True:
         try:
             results = collection.get(
@@ -1813,6 +1820,8 @@ def file_already_mined(
                 if extract_mode is not None and not _metadata_matches_extract_mode(
                     meta, extract_mode
                 ):
+                    continue
+                if owner is not None and not owns(owner, meta):
                     continue
                 # Pre-v2 drawers have no version field — treat them as stale.
                 stored_version = meta.get("normalize_version", 1)
@@ -2073,6 +2082,16 @@ class StaleDrawerPurgeFailed(RuntimeError):
     """
 
 
+class PriorTextArchiveFailed(StaleDrawerPurgeFailed):
+    """Conversation or diary text could not be journaled, so it was not replaced.
+
+    ``write_file_drawers`` records the text a preserving re-file is about to
+    overwrite or remove before it writes; when that append fails, nothing it
+    would have destroyed is touched. Callers count it like a failed purge: the
+    file stays unfinished and the next mine retries (upstream 1c65c691).
+    """
+
+
 def _source_file_delete_ids(collection, source_file: str, extract_mode: Optional[str]) -> list:
     """Collect drawer IDs for one source file in one extraction mode's scope.
 
@@ -2132,7 +2151,9 @@ def _stored_vectors(collection, ids: list) -> dict:
     return dict(zip(got.get("ids") or [], vectors))
 
 
-def _split_unchanged(collection, batch: list, identity, total: Optional[int]) -> tuple:
+def _split_unchanged(
+    collection, batch: list, identity, total: Optional[int], prior: Optional[dict] = None
+) -> tuple:
     """Split ``batch`` into rows to embed and rows whose stored vector still fits.
 
     Upstream #2813 with a stricter test. A drawer keeps its vector only when
@@ -2160,6 +2181,9 @@ def _split_unchanged(collection, batch: list, identity, total: Optional[int]) ->
     text differs, or the row carries another ``chunk_total`` than this pass's
     ``total``: a killed re-file already stored the new text, so its retry
     finds the text equal while the closets still describe the old file.
+
+    ``prior``, when given, receives ``{drawer_id: (document, metadata)}`` for
+    every drawer of the batch already stored, as read before any write.
     """
     embedder = identity.model_name if identity else ""
     existing = collection.get(
@@ -2172,6 +2196,8 @@ def _split_unchanged(collection, batch: list, identity, total: Optional[int]) ->
     stored = {
         drawer_id: (doc, meta or {}) for drawer_id, doc, meta in zip(ids, documents, metadatas)
     }
+    if prior is not None:
+        prior.update(stored)
     merges = getattr(collection, "upsert_merges_metadata", False) is True
     rows, candidates, changed = [], [], []
     for drawer_id, doc, meta in batch:
@@ -2214,6 +2240,69 @@ def _upsert(collection, rows: list, embeddings=None) -> None:
     )
 
 
+def _journal_rows(rows: list) -> list:
+    """The ``(drawer_id, document, metadata)`` rows that hold text worth journaling."""
+    from .retention import is_bookkeeping
+
+    return [
+        (drawer_id, doc, meta)
+        for drawer_id, doc, meta in rows
+        if isinstance(doc, str) and not is_bookkeeping(meta, drawer_id)
+    ]
+
+
+def _archive_prior_text(palace_path, source_file: str, rows: list, reason: str) -> None:
+    """Journal the text a preserving re-file is about to overwrite or remove.
+
+    Raises :class:`PriorTextArchiveFailed` when the journal cannot take it, so
+    the caller writes nothing that would destroy that text.
+    """
+    rows = _journal_rows(rows)
+    if not rows:
+        return
+    from . import revisions
+
+    try:
+        revisions.append_drawer_revisions(
+            os.path.expanduser(palace_path) if palace_path else palace_path,
+            [
+                (drawer_id, doc, {**meta, "revision_reason": reason})
+                for drawer_id, doc, meta in rows
+            ],
+        )
+    except OSError as exc:
+        raise PriorTextArchiveFailed(
+            f"could not journal the prior text of {len(rows)} drawers of {source_file!r} "
+            f"({exc!r}); nothing was replaced and the next mine retries"
+        ) from exc
+
+
+def _owned_rows(collection, ids: list, owner: str) -> tuple:
+    """Split ``ids`` into the rows ``owner`` may remove and a count of the rest.
+
+    Returns ``(owned, kept)``: ``owned`` is ``(drawer_id, document, metadata)``
+    for each row :func:`mempalace.retention.owns` gives ``owner``; ``kept``
+    counts the rows another producer filed under the same path.
+    """
+    from .retention import owns
+
+    owned, kept = [], 0
+    for start in range(0, len(ids), DRAWER_UPSERT_BATCH_SIZE):
+        got = collection.get(
+            ids=ids[start : start + DRAWER_UPSERT_BATCH_SIZE],
+            include=["documents", "metadatas"],
+        )
+        got_ids = got.get("ids") or []
+        documents = got.get("documents") or [None] * len(got_ids)
+        metadatas = got.get("metadatas") or [None] * len(got_ids)
+        for drawer_id, doc, meta in zip(got_ids, documents, metadatas):
+            if owns(owner, meta or {}):
+                owned.append((drawer_id, doc, meta or {}))
+            else:
+                kept += 1
+    return owned, kept
+
+
 def write_file_drawers(
     collection,
     source_file: str,
@@ -2221,6 +2310,8 @@ def write_file_drawers(
     *,
     extract_mode: Optional[str] = None,
     prune: bool = True,
+    owner: Optional[str] = None,
+    palace_path: Optional[str] = None,
 ) -> int:
     """File one source file's drawers: write the new ones, then drop the stale.
 
@@ -2240,10 +2331,29 @@ def write_file_drawers(
 
     Without ``prune`` the drawers are written as given and nothing is removed.
 
+    ``owner`` names the miner filing (``project``, ``format``, ``convo`` or
+    ``diary``; see :mod:`mempalace.retention`, upstream 1c65c691). A path is
+    not an ownership scope: the prune removes only the rows that miner filed,
+    and keeps a conversation, diary, manual or other producer's drawer stored
+    under the same ``source_file``. A ``convo`` or ``diary`` re-file preserves
+    memory: before it overwrites a drawer's text or removes a drawer, the
+    prior text and metadata are journaled to the palace's
+    ``drawer_revisions.jsonl`` (``palace_path``) in one fsynced append per
+    batch, and if that append fails nothing is overwritten or removed. An
+    unchanged re-file journals nothing and pays nothing. Without ``owner``
+    the prune takes every row in the scope and nothing is journaled.
+
     Returns a :class:`FiledDrawers` count of the drawers written. Raises
     :class:`StaleDrawerPurgeFailed` when the stale drawers could not be
-    removed; an error in :data:`MINE_ABORTS` (a dead backend) propagates as is.
+    removed and :class:`PriorTextArchiveFailed` when prior text could not be
+    journaled; an error in :data:`MINE_ABORTS` (a dead backend) propagates
+    as is.
     """
+    from .retention import OWNERS, PRESERVING_OWNERS
+
+    if owner is not None and owner not in OWNERS:
+        raise ValueError(f"unknown drawer owner {owner!r}")
+    preserving = owner in PRESERVING_OWNERS
     total = len(drawers)
     identity = _current_embedder_identity(collection)
     stamp = {EMBEDDER_STAMP_KEY: identity.model_name} if identity else {}
@@ -2255,9 +2365,21 @@ def write_file_drawers(
     for start in range(0, len(drawers), DRAWER_UPSERT_BATCH_SIZE):
         batch = drawers[start : start + DRAWER_UPSERT_BATCH_SIZE]
         assert_no_collisions([(drawer_id, meta) for drawer_id, _, meta in batch], collection)
+        prior: dict = {}
         to_embed, reuse, reuse_vectors, batch_changed = _split_unchanged(
-            collection, batch, identity, total if prune else None
+            collection, batch, identity, total if prune else None, prior
         )
+        if preserving:
+            _archive_prior_text(
+                palace_path,
+                source_file,
+                [
+                    (drawer_id, *prior[drawer_id])
+                    for drawer_id, doc, _ in batch
+                    if drawer_id in prior and prior[drawer_id][0] != doc
+                ],
+                "remine_overwrite",
+            )
         _upsert(collection, reuse, embeddings=reuse_vectors)
         _upsert(collection, to_embed)
         written += reuse + to_embed
@@ -2266,21 +2388,36 @@ def write_file_drawers(
         return FiledDrawers(len(written))
 
     fresh = {drawer_id for drawer_id, _, _ in drawers}
+    kept = 0
     try:
         stale = [
             drawer_id
             for drawer_id in _source_file_delete_ids(collection, source_file, extract_mode)
             if drawer_id not in fresh
         ]
+        if stale and owner is not None:
+            owned, kept = _owned_rows(collection, stale, owner)
+            stale = [drawer_id for drawer_id, _, _ in owned]
+            if preserving:
+                _archive_prior_text(palace_path, source_file, owned, "remine_prune")
         if stale:
             collection.delete(ids=stale)
     except MINE_ABORTS:
+        raise
+    except PriorTextArchiveFailed:
         raise
     except Exception as exc:
         raise StaleDrawerPurgeFailed(
             f"stale-drawer purge failed for {source_file!r} ({exc!r}); the new drawers "
             "stay marked unfinished and the next mine retries"
         ) from exc
+    if kept:
+        logger.info(
+            "kept %d drawers another producer filed under %r while re-filing it as %s",
+            kept,
+            source_file,
+            owner,
+        )
     for start in range(0, len(written), DRAWER_UPSERT_BATCH_SIZE):
         batch = written[start : start + DRAWER_UPSERT_BATCH_SIZE]
         collection.update(

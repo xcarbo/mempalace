@@ -663,7 +663,9 @@ def _file_chunks_locked(
                 meta["entities"] = entities
             drawer_id = make_drawer_id_from_chunk(wing, room, source_file, chunk["chunk_index"])
             drawers.append((drawer_id, text, meta))
-        drawers_added = write_file_drawers(collection, source_file, drawers, extract_mode="format")
+        drawers_added = write_file_drawers(
+            collection, source_file, drawers, extract_mode="format", owner="format"
+        )
     return int(drawers_added), False
 
 

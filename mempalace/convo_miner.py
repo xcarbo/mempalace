@@ -721,6 +721,7 @@ def _file_chunks_locked(
     content_dedup=True,
     content_hash=None,
     source_mtime: Optional[float] = None,
+    palace_path: Optional[str] = None,
 ):
     """Lock the source file and replace its drawers in this extraction mode.
 
@@ -741,6 +742,13 @@ def _file_chunks_locked(
     place (/compact) and re-mined smaller, a skipped twin is not re-checked
     until the next global re-mine (schema bump), which self-heals the gap;
     the on-disk transcript remains the verbatim record throughout.
+
+    A conversation is preserved memory (upstream 1c65c691): the text a rebuild
+    overwrites or drops is journaled to ``palace_path``'s
+    ``drawer_revisions.jsonl`` first, and the prune leaves drawers other
+    producers filed for the same path. A journal that cannot take the text
+    raises ``PriorTextArchiveFailed``, a ``StaleDrawerPurgeFailed``: nothing
+    is replaced and the file is skipped for the next mine to retry.
 
     Returns (drawers_added, room_counts_delta, skipped, dedup_lineage).
     """
@@ -845,7 +853,12 @@ def _file_chunks_locked(
         # drawers stay marked unfinished, so the next mine retries.
         try:
             drawers_added = write_file_drawers(
-                collection, source_file, drawers, extract_mode=extract_mode
+                collection,
+                source_file,
+                drawers,
+                extract_mode=extract_mode,
+                owner="convo",
+                palace_path=palace_path,
             )
         except StaleDrawerPurgeFailed as exc:
             print(f"  ! [skip] {exc}", file=sys.stderr)
@@ -1379,6 +1392,7 @@ def _mine_convos_impl(
             content_dedup=palace_config.convo_content_dedup,
             content_hash=content_hash,
             source_mtime=source_mtime,
+            palace_path=palace_path,
         )
         if skipped:
             files_skipped += 1

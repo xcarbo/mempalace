@@ -1436,8 +1436,12 @@ def test_process_file_skips_the_file_when_the_stale_drawer_purge_fails(tmp_path,
             self.update_called = False
 
         def get(self, where=None, offset=0, **kwargs):
+            # One stale drawer the project miner filed earlier for this path.
+            old = {"source_file": str(source), "normalize_version": 1, "chunk_total": 1}
             if where and not offset:
-                return {"ids": ["old"], "metadatas": [{"source_file": where["source_file"]}]}
+                return {"ids": ["old"], "metadatas": [old]}
+            if kwargs.get("ids") == ["old"]:
+                return {"ids": ["old"], "documents": ["old text"], "metadatas": [old]}
             return {"ids": [], "metadatas": []}
 
         def delete(self, *args, **kwargs):
