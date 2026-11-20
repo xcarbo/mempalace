@@ -43,6 +43,15 @@ from .version import __version__  # noqa: E402
 # case future chromadb versions re-introduce real telemetry calls.
 logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
 
+# Cap BLAS/OpenMP thread pools before numpy or chromadb loads. OpenBLAS
+# allocates one worker + buffer per logical core at import time (~800 MB
+# private commit on a 32-thread Windows host) even in processes that do no
+# multi-threaded BLAS work. setdefault preserves any operator-configured value.
+# (upstream a0a9c976; numpy on macOS uses Accelerate, so on the Mini this is
+# inert, while the Linux boxes' OpenBLAS numpy is capped.)
+for _blas_env in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_blas_env, "1")
+
 # NOTE: the previous block set ``ORT_DISABLE_COREML=1`` on macOS arm64 as a
 # supposed workaround for the #74 ARM64 segfault.  Two problems:
 #
