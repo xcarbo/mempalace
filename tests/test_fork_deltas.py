@@ -931,3 +931,45 @@ def test_the_level_filter_reads_its_index_and_pages_once(tmp_path, monkeypatch):
     assert any(s.startswith("SELECT COUNT(*) FROM documents") for s in statements), (
         "FORK DELTA REVERTED: the level wrapper's count() pages instead of counting in SQL"
     )
+
+
+def test_a_logical_drawer_lookup_seeks_both_parent_indexes(tmp_path):
+    """get-drawer's ``parent_drawer_id OR parent_entry_id`` (upstream 9e3c41e0, ported).
+
+    Ours: ``parent_entry_id`` is an untyped generated column with an index, and
+    an ``$or`` of indexed equalities compiles to ``rowid IN (... UNION ALL ...)``.
+    Upstream joins its arms with UNION; on SQLite 3.53 that sorted merge makes
+    every arm walk the (collection_id) index, so taking upstream's hunk whole
+    brings back a full-collection walk per get-drawer, with every row still right.
+    """
+    from mempalace.backends import PalaceRef
+    from mempalace.backends import sqlite_exact
+
+    backend = sqlite_exact.SQLiteExactBackend()
+    col = backend.get_collection(
+        palace=PalaceRef(id=str(tmp_path), local_path=str(tmp_path)),
+        collection_name="mempalace_drawers",
+        create=True,
+    )
+    col.add(
+        ids=["a", "b"],
+        documents=["one", "two"],
+        metadatas=[{"parent_drawer_id": "g"}, {"parent_entry_id": "g"}],
+        embeddings=[[1.0, 0.0]] * 2,
+    )
+    conn = col._handle.conn
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        where = {"$or": [{"parent_drawer_id": "g"}, {"parent_entry_id": "g"}]}
+        assert col.get(where=where).ids == ["a", "b"]
+    finally:
+        conn.set_trace_callback(None)
+    (sql,) = [s for s in statements if "FROM documents" in s and "parent_" in s]
+    plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+    backend.close()
+    assert "UNION ALL" in sql, (
+        f"FORK DELTA REVERTED: the parent $or arms are not joined by UNION ALL: {sql}"
+    )
+    for index in ("idx_documents_parent_drawer_id", "idx_documents_parent_entry_id"):
+        assert index in plan, f"FORK DELTA REVERTED: get-drawer no longer seeks {index}: {plan}"

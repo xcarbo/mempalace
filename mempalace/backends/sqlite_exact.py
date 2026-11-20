@@ -251,7 +251,11 @@ _GENERATED_META_COLUMNS = ("wing", "room", "authored_at", "source_file", "parent
 # that has it, a where on this key alone (the level filter with no caller
 # filter) is forced onto its index, so the filter is an index-only walk
 # instead of a JSON parse of every row (fork delta: levels read speed).
-_GENERATED_UNTYPED_COLUMNS = ("access",)
+# ``parent_entry_id`` is the diary chunks' logical-drawer key: get-drawer asks
+# for ``parent_drawer_id OR parent_entry_id``, and with only the first indexed
+# that OR walked the whole collection (upstream 9e3c41e0). Untyped, not TEXT,
+# so it is exactly the JSON value, as upstream's expression index is.
+_GENERATED_UNTYPED_COLUMNS = ("access", "parent_entry_id")
 # How often a handle whose palace lacks an untyped column or its index looks
 # again (``_SQLiteExactHandle.maybe_refresh_schema``).
 _SCHEMA_RECHECK_SECONDS = 30.0
@@ -269,7 +273,11 @@ _ORDERED_OPS = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
 
 
 def _compile_where(
-    where: Optional[dict], prefix: str = "", columns: frozenset = frozenset()
+    where: Optional[dict],
+    prefix: str = "",
+    columns: frozenset = frozenset(),
+    collection_id: Optional[int] = None,
+    indexed: frozenset = frozenset(),
 ) -> tuple[str, list]:
     """Compile a chroma-style ``where`` dict to a SQL predicate over ``documents``.
 
@@ -283,10 +291,64 @@ def _compile_where(
     ``prefix`` qualifies column references (e.g. ``"d."``) for use in joins.
     ``columns`` names the ``_GENERATED_UNTYPED_COLUMNS`` this palace has
     built; those keys read the column instead of parsing ``metadata_json``.
+    ``collection_id``, when given, lets an ``$or`` of indexed equalities
+    compile to a union of index seeks (see :func:`_seekable_or`); ``indexed``
+    names the untyped columns whose index exists, the only ones it seeks.
     """
     params: list = []
-    sql = _compile_where_node(where or {}, prefix, params, columns)
+    sql = _compile_where_node(where or {}, prefix, params, columns, collection_id, indexed)
     return sql, params
+
+
+# Below SQLite's compound-SELECT limit (500), with room to spare.
+_MAX_UNION_ARMS = 100
+
+
+def _seekable_or(children, indexed: frozenset) -> bool:
+    """True when every ``$or`` child is one ``$eq`` on an indexed column,
+    over at least two keys.
+
+    ``collection_id = ? AND (a IS ? OR b IS ?)`` makes SQLite walk the
+    collection index and test every row, even with both columns indexed (no
+    ANALYZE stats). get-drawer's ``parent_drawer_id OR parent_entry_id`` on
+    a 405k-row copy of the Mini palace: 490 ms warm, 4 s cold, per miss. One
+    ``SELECT rowid`` arm per child seeks its own index instead: 0.2 ms
+    (upstream 9e3c41e0, ``_get_where_sql``). The arms are joined with UNION
+    ALL, not upstream's UNION: ``rowid IN (...)`` already returns a row
+    once, and UNION's sorted merge makes the planner pick the rowid-ordered
+    (collection_id) index for every arm, a full walk again (SQLite 3.53).
+    Only this shape is rewritten, so every arm is a seek and no other filter
+    changes plan; a one-key ``$or`` (the level filter's ``access`` clause)
+    keeps its forced index (fork delta: levels read speed).
+    """
+    if not isinstance(children, list) or not 1 < len(children) <= _MAX_UNION_ARMS:
+        return False
+    keys = set()
+    for child in children:
+        if not isinstance(child, dict) or len(child) != 1:
+            return False
+        ((key, value),) = child.items()
+        if key.startswith("$"):
+            return False
+        if isinstance(value, dict):
+            if len(value) != 1:
+                return False
+            ((op, operand),) = value.items()
+        else:
+            op, operand = "$eq", value
+        # ``$in`` compiles inside COALESCE(...), which no index serves, and an
+        # ``IS NULL`` arm seeks the NULL range, nearly every row. Either arm
+        # costs a full walk plus a rowid probe per row, so the plain OR's one
+        # sequential walk stays cheaper.
+        if op != "$eq" or operand is None:
+            return False
+        # ``indexed`` (the untyped columns with their index), not the columns
+        # alone: a read-only handle can see the column before the writer's
+        # CREATE INDEX lands, and that arm would walk the collection.
+        if not (key in indexed or (key in _GENERATED_META_COLUMNS and isinstance(operand, str))):
+            return False
+        keys.add(key)
+    return len(keys) > 1
 
 
 def _where_keys(where: Optional[dict]) -> set:
@@ -325,20 +387,37 @@ def _index_hint(where: Optional[dict], where_document: Optional[dict], indexed: 
     return ""
 
 
-def _compile_where_node(node: dict, prefix: str, params: list, columns: frozenset) -> str:
+def _compile_where_node(
+    node: dict,
+    prefix: str,
+    params: list,
+    columns: frozenset,
+    collection_id: Optional[int] = None,
+    indexed: frozenset = frozenset(),
+) -> str:
     if not isinstance(node, dict):
         raise _WhereNotTranslatable("where clause must be a dict")
     parts: list[str] = []
     for key, expected in node.items():
         if key == "$and":
             sub = [
-                _compile_where_node(clause, prefix, params, columns) for clause in expected or []
+                _compile_where_node(clause, prefix, params, columns, collection_id, indexed)
+                for clause in expected or []
             ]
             parts.append("(" + " AND ".join(sub) + ")" if sub else "1")
             continue
         if key == "$or":
+            if collection_id is not None and _seekable_or(expected, indexed):
+                arms = []
+                for clause in expected:
+                    params.append(collection_id)
+                    arm = _compile_where_node(clause, "", params, columns)
+                    arms.append(f"SELECT rowid FROM documents WHERE collection_id = ? AND {arm}")
+                parts.append(f"{prefix}rowid IN (" + " UNION ALL ".join(arms) + ")")
+                continue
             sub = [
-                _compile_where_node(clause, prefix, params, columns) for clause in expected or []
+                _compile_where_node(clause, prefix, params, columns, collection_id, indexed)
+                for clause in expected or []
             ]
             parts.append("(" + " OR ".join(sub) + ")" if sub else "0")
             continue
@@ -354,6 +433,19 @@ def _compile_where_node(node: dict, prefix: str, params: list, columns: frozense
     return "(" + " AND ".join(parts) + ")"
 
 
+def _text_operand(op: str, operand) -> bool:
+    """True when a TEXT generated column compares ``operand`` like the JSON does."""
+    if op in ("$eq", "$ne"):
+        return operand is None or isinstance(operand, str)
+    if op in ("$in", "$nin"):
+        return isinstance(operand, (list, tuple)) and all(
+            v is None or isinstance(v, str) for v in operand
+        )
+    if op in _ORDERED_OPS:
+        return isinstance(operand, str)
+    return False
+
+
 def _compile_where_op(
     key: str, op: str, operand, prefix: str, params: list, columns: frozenset = frozenset()
 ) -> str:
@@ -362,11 +454,17 @@ def _compile_where_op(
     # An untyped generated column IS json_extract(metadata_json, '$."key"'),
     # stored in its index, so reading it is the same value without the parse.
     untyped_column = key in columns
+    # A TEXT generated column coerces what it stores and what it is compared
+    # with: a stored JSON 1 reads back as '1', and ``col IS 1`` compares as
+    # '1'. Python's ``_matches_where`` tells 1 from "1", so the column only
+    # answers text (and NULL) operands; any other operand reads the JSON
+    # (upstream 9e3c41e0, ``_text_equality_operand``).
+    text_column = key in _GENERATED_META_COLUMNS and _text_operand(op, operand)
 
     def value_expr() -> str:
         # Each call emits one occurrence of the value expression, appending its
         # path parameter in the same left-to-right order SQLite binds ``?``s.
-        if key in _GENERATED_META_COLUMNS or untyped_column:
+        if text_column or untyped_column:
             return f"{prefix}{key}"
         params.append(f'$."{key}"')
         return f"json_extract({prefix}metadata_json, ?)"
@@ -978,7 +1076,12 @@ class SQLiteExactCollection(BaseCollection):
         compiled = True
         try:
             if where is not None:
-                sql_part, w_params = _compile_where(where, columns=self._handle.untyped_columns)
+                sql_part, w_params = _compile_where(
+                    where,
+                    columns=self._handle.untyped_columns,
+                    collection_id=collection_id,
+                    indexed=self._handle.indexed_untyped,
+                )
                 compiled_clauses.append(sql_part)
                 compiled_params.extend(w_params)
             if where_document is not None:
@@ -1710,13 +1813,18 @@ class SQLiteExactCollection(BaseCollection):
         if where is None:
             return self.count()
         _validate_where(where)
-        try:
-            where_sql, where_params = _compile_where(where, columns=self._handle.untyped_columns)
-        except _WhereNotTranslatable:
-            return None
-        hint = _index_hint(where, None, self._handle.indexed_untyped)
         with self._cursor() as cur:
             collection_id = self._collection_id(cur)
+            try:
+                where_sql, where_params = _compile_where(
+                    where,
+                    columns=self._handle.untyped_columns,
+                    collection_id=collection_id,
+                    indexed=self._handle.indexed_untyped,
+                )
+            except _WhereNotTranslatable:
+                return None
+            hint = _index_hint(where, None, self._handle.indexed_untyped)
             row = cur.execute(
                 f"SELECT COUNT(*) FROM documents {hint}WHERE collection_id = ? AND ({where_sql})",
                 (collection_id, *where_params),

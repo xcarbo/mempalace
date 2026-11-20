@@ -75,7 +75,7 @@ def test_access_column_matches_the_json_path(tmp_path, where):
     """Read through the generated column or through the JSON, the same rows."""
     _b, col = _open(tmp_path)
     _seed(col)
-    assert col._handle.untyped_columns == frozenset({"access"})
+    assert "access" in col._handle.untyped_columns
     fast = col.get(where=where, include=["metadatas"])
     fast_page = col.get(where=where, limit=3, offset=2, include=["metadatas"])
     fast_count = col.count_where(where)
@@ -219,8 +219,8 @@ def test_a_palace_without_the_access_column_reads_the_json(tmp_path):
     _strip_access_column(tmp_path)
 
     _b, ro = _open(tmp_path, read_only=True)
-    assert ro._handle.untyped_columns == frozenset()
-    assert ro._handle.indexed_untyped == frozenset()
+    assert "access" not in ro._handle.untyped_columns
+    assert "access" not in ro._handle.indexed_untyped
     statements: list[str] = []
     ro._handle.conn.set_trace_callback(statements.append)
     try:
@@ -244,12 +244,12 @@ def test_a_read_only_handle_picks_up_a_later_upgrade(tmp_path, monkeypatch):
     other.execute("SELECT COUNT(*) FROM documents").fetchone()  # holds the WAL open
     _b, ro = _open(tmp_path, read_only=True)
     assert not ro._handle.immutable
-    assert ro._handle.indexed_untyped == frozenset()
+    assert "access" not in ro._handle.indexed_untyped
 
     _open(tmp_path)  # a writable open upgrades the file again
     monkeypatch.setattr(se, "_SCHEMA_RECHECK_SECONDS", 0.0)
     ro.count_where(_level_where(2))
-    assert ro._handle.indexed_untyped == frozenset({"access"})
+    assert "access" in ro._handle.indexed_untyped
     other.close()
 
 
