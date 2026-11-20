@@ -2282,15 +2282,18 @@ def _owned_rows(collection, ids: list, owner: str) -> tuple:
 
     Returns ``(owned, kept)``: ``owned`` is ``(drawer_id, document, metadata)``
     for each row :func:`mempalace.retention.owns` gives ``owner``; ``kept``
-    counts the rows another producer filed under the same path.
+    counts the rows another producer filed under the same path. Only a
+    preserving owner journals, so only it reads the documents; for the
+    others ``document`` is ``None`` and the read stays metadata-only.
     """
-    from .retention import owns
+    from .retention import PRESERVING_OWNERS, owns
 
+    include = ["documents", "metadatas"] if owner in PRESERVING_OWNERS else ["metadatas"]
     owned, kept = [], 0
     for start in range(0, len(ids), DRAWER_UPSERT_BATCH_SIZE):
         got = collection.get(
             ids=ids[start : start + DRAWER_UPSERT_BATCH_SIZE],
-            include=["documents", "metadatas"],
+            include=include,
         )
         got_ids = got.get("ids") or []
         documents = got.get("documents") or [None] * len(got_ids)
