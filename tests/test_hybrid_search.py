@@ -413,6 +413,90 @@ def test_archive_wings_env_accepts_a_list(monkeypatch):
     assert archive_wings() == {"sessions", "diary"}
 
 
+def _seed_transcript_and_curated_in_one_wing(palace_path):
+    """A mined transcript and a curated drawer, both in a PROJECT wing.
+
+    The shape of the palace since the 2026-10-19 wings split: transcripts are
+    filed in their project's wing, not in ``sessions``, and only their
+    ``ingest_mode`` says they are archive.
+    """
+    col = get_collection(palace_path, create=True)
+    col.upsert(
+        ids=["CONVO", "CUR"],
+        documents=[
+            "We talked about the deploy rollback policy in passing during the session.",
+            "Decision: the deploy rollback policy is two-stage with a manual gate.",
+        ],
+        metadatas=[
+            {
+                "wing": "ops",
+                "room": "technical",
+                "source_file": "transcript.jsonl",
+                "ingest_mode": "convos",
+            },
+            {"wing": "ops", "room": "decisions", "source_file": "decisions.md"},
+        ],
+    )
+
+
+def test_transcript_in_a_project_wing_is_demoted(tmp_path, monkeypatch):
+    """Archive is provenance, not wing: a convos drawer outside ``sessions``
+    is demoted, unscoped and wing-scoped alike."""
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_RANK_PENALTY", raising=False)
+    palace = str(tmp_path / "palace")
+    _seed_transcript_and_curated_in_one_wing(palace)
+
+    for wing in (None, "ops"):
+        hits = search_memories(
+            "deploy rollback policy", palace_path=palace, wing=wing, n_results=5
+        )["results"]
+        ids = [h["drawer_id"] for h in hits]
+        assert "CONVO" in ids, "demotion must never drop the transcript from the results"
+        assert ids.index("CUR") < ids.index("CONVO")
+        assert next(h for h in hits if h["drawer_id"] == "CONVO")["archive_demoted"] is True
+        assert not next(h for h in hits if h["drawer_id"] == "CUR").get("archive_demoted")
+        # The provenance field is internal: it never reaches the caller.
+        assert not any("_ingest_mode" in h for h in hits)
+
+
+def test_empty_archive_env_disables_transcript_demotion_too(tmp_path, monkeypatch):
+    """MEMPALACE_ARCHIVE_WINGS="" restores the flat corpus, transcripts included."""
+    monkeypatch.setenv("MEMPALACE_ARCHIVE_WINGS", "")
+    palace = str(tmp_path / "palace")
+    _seed_transcript_and_curated_in_one_wing(palace)
+
+    hits = search_memories("deploy rollback policy", palace_path=palace, n_results=5)["results"]
+    assert not any(h.get("archive_demoted") for h in hits)
+
+
+def test_is_archive_hit_classifies_by_wing_or_provenance():
+    from mempalace.searcher import _is_archive_hit
+
+    archive = {"sessions"}
+    assert _is_archive_hit({"wing": "sessions"}, archive)
+    assert _is_archive_hit({"wing": "ops", "_ingest_mode": "convos"}, archive)
+    assert not _is_archive_hit({"wing": "ops", "_ingest_mode": None}, archive)
+    assert not _is_archive_hit({"wing": "ops", "_ingest_mode": "extract"}, archive)
+    assert _is_archive_hit({"wing": "ops", "_ingest_mode": "sweep"}, archive)
+    assert not _is_archive_hit({"wing": "sessions", "_ingest_mode": "convos"}, set())
+
+
+def test_blend_demotes_a_transcript_outside_the_archive_wing(monkeypatch):
+    """The rerank blend uses the same provenance test as the first stage."""
+    from mempalace import searcher as searcher_mod
+
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
+    hits = [
+        {"text": "CONVO", "_fused_raw": 1.0, "wing": "ops", "_ingest_mode": "convos"},
+        {"text": "CUR", "_fused_raw": 0.98, "wing": "ops"},
+        {"text": "PAD", "_fused_raw": 0.0, "wing": "ops"},
+    ]
+    monkeypatch.setattr(searcher_mod, "annotate_rerank_scores", _annotate_with([1.0, 0.98, 0.0]))
+    out = searcher_mod._blend_rerank("q", hits)
+    assert [h["text"] for h in out] == ["CUR", "CONVO", "PAD"]
+
+
 # ── fusion mode: RRF vs weighted (MEMPALACE_FUSION) ──────────────────────────
 
 
@@ -565,28 +649,94 @@ def test_blend_weight_env_parses_and_rejects_nonsense(monkeypatch):
 # ── vector-lane candidate floor (demotion needs curated material) ────────────
 
 
-def test_vector_candidate_floor_applies_only_when_archive_can_crowd(monkeypatch):
+def test_vector_candidate_floor_applies_whenever_archive_can_crowd(monkeypatch):
     """The archive demotion runs on the candidate pool; with a fetch of only
     n*3 chunks the pool was ~90% sessions rows and a curated drawer at
     vector rank 16+ was cut before demotion could promote it (agent-03,
-    2026-08-08). The floor mirrors _LEXICAL_CANDIDATE_FLOOR: unscoped
-    searches over an archive-bearing palace fetch at least
-    _VECTOR_CANDIDATE_FLOOR chunks; wing-scoped searches and palaces with
-    the mechanism disabled keep the cheap proportional fetch."""
+    2026-08-08). The floor mirrors _LEXICAL_CANDIDATE_FLOOR: every search
+    over an archive-bearing palace fetches at least _VECTOR_CANDIDATE_FLOOR
+    chunks, wing-scoped or not (a project wing holds its transcripts since
+    the 2026-10-19 wings split); palaces with the mechanism disabled keep
+    the cheap proportional fetch."""
     from mempalace import searcher as searcher_mod
-    from mempalace.searcher import _VECTOR_CANDIDATE_FLOOR, _vector_candidate_count
+    from mempalace.searcher import (
+        _LEXICAL_CANDIDATE_FLOOR,
+        _VECTOR_CANDIDATE_FLOOR,
+        _lexical_candidate_count,
+        _vector_candidate_count,
+    )
 
     monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
     monkeypatch.setattr(searcher_mod, "rerank_enabled", lambda: False)
-    assert _vector_candidate_count(5, None) == _VECTOR_CANDIDATE_FLOOR
-    assert _vector_candidate_count(30, None) == 90  # proportional once past the floor
-    assert _vector_candidate_count(5, "mempalace") == 15
+    assert _vector_candidate_count(5) == _VECTOR_CANDIDATE_FLOOR
+    assert _vector_candidate_count(30) == 90  # proportional once past the floor
+    assert _lexical_candidate_count(5) == _LEXICAL_CANDIDATE_FLOOR
 
     monkeypatch.setenv("MEMPALACE_ARCHIVE_WINGS", "")
-    assert _vector_candidate_count(5, None) == 15
+    assert _vector_candidate_count(5) == 15
+    assert _lexical_candidate_count(5) == 15
 
     monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
     monkeypatch.setattr(searcher_mod, "rerank_enabled", lambda: True)
-    assert _vector_candidate_count(5, None) == max(
+    assert _vector_candidate_count(5) == max(
         _VECTOR_CANDIDATE_FLOOR, searcher_mod.MAX_RERANK_POOL * 2
     )
+
+
+def test_filtered_rank_is_stable_under_the_requested_result_count(tmp_path, monkeypatch):
+    """Chris, 2026-08-28: search rank must be stable under the requested
+    result count (follow-up 072be8cb). A wing-scoped search used to fetch
+    n*3 candidates per lane, and _hybrid_rank's BM25 normalisation and
+    imputed vector similarity are pool-relative, so the same query ranked
+    the same wing differently at k=10 and k=20. With the floors applied to
+    the scoped path the pool, and so the ranking, does not move.
+
+    The guarantee holds while n*3 stays under the floors (k <= 20 for the
+    vector lane at 60). The wing here is smaller than the floor, so k=40's
+    wider fetch still returns the same pool; on a large wing k=40 can
+    differ."""
+    import random
+
+    from mempalace import searcher as searcher_mod
+
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
+    monkeypatch.setattr(searcher_mod, "rerank_enabled", lambda: False)
+    rng = random.Random(7)
+    vocab = (
+        "deploy rollback policy gate manual stage release canary traffic "
+        "database migration schema backup restore incident outage pager "
+        "frontend cache header cookie session token build pipeline runner"
+    ).split()
+    palace = str(tmp_path / "palace")
+    col = get_collection(palace, create=True)
+    n = 55  # more than the old k=10 pool (30), within the vector floor (60)
+    col.upsert(
+        ids=[f"D{i:02d}" for i in range(n)],
+        documents=[
+            " ".join(rng.choice(vocab) for _ in range(rng.randint(6, 30))) for _ in range(n)
+        ],
+        metadatas=[
+            {"wing": "proj", "room": "notes", "source_file": f"note{i}.md", "chunk_index": 0}
+            for i in range(n)
+        ],
+    )
+    # Plus a busy neighbouring wing the filter must keep out.
+    col.upsert(
+        ids=[f"X{i:02d}" for i in range(20)],
+        documents=["deploy rollback policy gate"] * 20,
+        metadatas=[
+            {"wing": "other", "room": "notes", "source_file": f"x{i}.md", "chunk_index": 0}
+            for i in range(20)
+        ],
+    )
+
+    def top10(k):
+        hits = search_memories(
+            "deploy rollback policy gate", palace_path=palace, wing="proj", n_results=k
+        )["results"]
+        assert all(h["wing"] == "proj" for h in hits)
+        return [h["drawer_id"] for h in hits][:10]
+
+    at10, at20, at40 = top10(10), top10(20), top10(40)
+    assert len(at10) == 10
+    assert at10 == at20 == at40

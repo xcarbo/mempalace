@@ -1348,7 +1348,7 @@ class TestSearchMemoriesDateFilter:
         from mempalace.palace import get_collection
         from mempalace.searcher import _candidate_pool_size, _vector_candidate_count
 
-        fetch_width = max(_vector_candidate_count(1, None), _candidate_pool_size(1, True))
+        fetch_width = max(_vector_candidate_count(1), _candidate_pool_size(1, True))
 
         col = get_collection(palace_path, create=True)
         ids, docs, metas = [], [], []

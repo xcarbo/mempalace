@@ -75,6 +75,15 @@ Register:
     both completeness and the prune to the destination wing, which re-mines
     every transcript with a curated move and keeps a second live copy of every
     transcript whose derived wing changed.
+
+25. Archive demotion by provenance (``searcher._is_archive_hit``): a candidate
+    is demoted when its wing is an archive wing OR its ``ingest_mode`` is
+    ``convos`` or ``sweep``, and both candidate floors apply to wing-scoped
+    searches too.
+    Upstream has no archive demotion and no floors at all (its searcher is a
+    package since 3.11), so a merge that takes the vector-hit builder or the
+    count functions whole drops ``_ingest_mode`` or the scoped floor, and
+    every transcript ranks at full score again with nothing failing.
 """
 
 from __future__ import annotations
@@ -1076,3 +1085,28 @@ def test_a_transcript_keeps_one_live_copy_across_wings(tmp_path, monkeypatch):
         "FORK DELTA REVERTED: a re-mine into a new wing left the old wing's rows "
         "live; the prune is scoped to the destination wing."
     )
+
+
+def test_transcripts_are_demoted_by_provenance_and_scoped_search_is_floored(monkeypatch):
+    """Delta 25 — archive is provenance, not wing; the scoped pool is floored.
+
+    Since the 2026-10-19 wings split, transcripts live in project wings. Wing-only
+    demotion left 365k of 411k drawers at full score and dropped 14 golden cases.
+    """
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
+    assert searcher._is_archive_hit({"wing": "proj", "_ingest_mode": "convos"}, {"sessions"}), (
+        "FORK DELTA REVERTED: a convos drawer outside the archive wing is not demoted"
+    )
+    for builder in (searcher._merge_bm25_union_candidates, searcher.search_memories):
+        assert '"_ingest_mode": meta.get("ingest_mode")' in inspect.getsource(builder), (
+            f"FORK DELTA REVERTED: {builder.__name__} no longer carries _ingest_mode, "
+            "so no candidate it builds can be demoted as a transcript"
+        )
+    monkeypatch.setattr(searcher, "rerank_enabled", lambda: False)
+    assert searcher._vector_candidate_count(1) == searcher._VECTOR_CANDIDATE_FLOOR
+    assert searcher._lexical_candidate_count(1) == searcher._LEXICAL_CANDIDATE_FLOOR
+    for fn in (searcher._vector_candidate_count, searcher._lexical_candidate_count):
+        assert "wing" not in inspect.signature(fn).parameters, (
+            f"FORK DELTA REVERTED: {fn.__name__} takes a wing again; the scoped "
+            "pool must be floored (rank stable under k, Chris 2026-08-28)"
+        )

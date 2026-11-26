@@ -505,7 +505,7 @@ def _hybrid_rank(
         # drawer no longer takes the slot. This is the whole "dim" state: a
         # multiplier on the score, no metadata written, no drawer touched, and
         # reversible by one env var.
-        if archive and penalty < 1.0 and r.get("wing") in archive:
+        if penalty < 1.0 and _is_archive_hit(r, archive):
             score *= penalty
             r["archive_demoted"] = True
         r["_fused_score"] = score
@@ -1341,33 +1341,42 @@ _LEXICAL_CANDIDATE_FLOOR = 300
 _VECTOR_CANDIDATE_FLOOR = 60
 
 
-def _vector_candidate_count(n_results: int, wing: str) -> int:
+def _vector_candidate_count(n_results: int) -> int:
     """How many vector-lane chunks to fetch for the rank pool.
 
-    Same shape as :func:`_lexical_candidate_count`: proportional (n*3) when
-    the search is wing-scoped or the archive mechanism is disabled, floored
-    at ``_VECTOR_CANDIDATE_FLOOR`` otherwise so the demotion has curated
-    candidates to promote. When the second-stage reranker is enabled the
-    fetch is additionally widened so its pool holds ~MAX_RERANK_POOL
-    distinct drawers even after chunk dedup.
+    Same shape as :func:`_lexical_candidate_count`: floored at
+    ``_VECTOR_CANDIDATE_FLOOR`` while the archive mechanism is on, so the
+    demotion has curated candidates to promote, proportional (n*3) when it
+    is disabled. When the second-stage reranker is enabled the fetch is
+    additionally widened so its pool holds ~MAX_RERANK_POOL distinct
+    drawers even after chunk dedup.
+
+    The floor applies to wing-scoped searches too (until 2026-11-26 it did
+    not). Since the wings split a project wing holds that project's
+    transcripts, so it is crowded exactly like the unscoped palace. And a
+    pool that grows with ``n_results`` moves the ranking:
+    :func:`_hybrid_rank` normalises BM25 and imputes the missing vector
+    similarity relative to the pool, so a filtered search ranked differently
+    at k=10 and k=20. Chris, 2026-08-28: search rank must be stable under
+    the requested result count (follow-up 072be8cb).
     """
     proportional = n_results * 3
-    if not wing and archive_wings():
+    if archive_wings():
         proportional = max(proportional, _VECTOR_CANDIDATE_FLOOR)
     if rerank_enabled():
         proportional = max(proportional, MAX_RERANK_POOL * 2)
     return proportional
 
 
-def _lexical_candidate_count(n_results: int, wing: str) -> int:
+def _lexical_candidate_count(n_results: int) -> int:
     """How many lexical candidates to fetch.
 
-    The floor applies only when the archive can actually crowd the lane. A
-    wing-scoped search is already past that problem, so it keeps the cheap
-    proportional fetch.
+    The floor applies whenever the archive mechanism is on, wing-scoped or
+    not; see :func:`_vector_candidate_count` for why the scoped path needs
+    it too.
     """
     proportional = n_results * 3
-    if wing or not archive_wings():
+    if not archive_wings():
         return proportional
     return max(proportional, _LEXICAL_CANDIDATE_FLOOR)
 
@@ -1423,7 +1432,7 @@ def _merge_bm25_union_candidates(
     try:
         lexical = drawers_col.lexical_search(
             query=query,
-            n_results=_lexical_candidate_count(n_results, wing),
+            n_results=_lexical_candidate_count(n_results),
             where=where or None,
         )
     except UnsupportedCapabilityError:
@@ -1463,6 +1472,7 @@ def _merge_bm25_union_candidates(
                 "bm25_score": round(float(hit.score), 3),
                 "_source_file_full": full_source,
                 "_chunk_index": meta.get("chunk_index"),
+                "_ingest_mode": meta.get("ingest_mode"),
             }
         )
 
@@ -1654,7 +1664,7 @@ def _blend_rerank(query: str, hits: list) -> list:
     scored = []
     for h, rr, fu in zip(pool, rerank_norm, fused_norm):
         blended = weight * rr + (1.0 - weight) * fu
-        if archive and penalty < 1.0 and h.get("wing") in archive:
+        if penalty < 1.0 and _is_archive_hit(h, archive):
             blended *= penalty
         scored.append((blended, h))
     scored.sort(
@@ -1738,6 +1748,7 @@ def _finalize_candidate_hits(
         h.pop("_source_file_full", None)
         h.pop("_chunk_index", None)
         h.pop("_parent_drawer_id", None)
+        h.pop("_ingest_mode", None)
         h.pop("_fused_raw", None)
         h.pop("_fused_score", None)
     return hits, None, lexical_lane
@@ -2024,7 +2035,9 @@ def archive_wings() -> set:
 
     Set ``MEMPALACE_ARCHIVE_WINGS`` to a comma-separated list to change the
     set, or to an empty string to disable the whole mechanism and restore a
-    single flat corpus.
+    single flat corpus. While the set is non-empty, transcripts are archive
+    in every wing as well (:func:`_is_archive_hit`); the wing list only adds
+    to that, it cannot exempt them.
     """
     raw = os.environ.get(ARCHIVE_WINGS_ENV)
     if raw is None:
@@ -2032,12 +2045,39 @@ def archive_wings() -> set:
     return {name.strip() for name in raw.split(",") if name.strip()}
 
 
+# Producers whose drawers are transcripts: the convo miner and the sweeper.
+ARCHIVE_INGEST_MODES = frozenset({"convos", "sweep"})
+
+
+def _is_archive_hit(hit: dict, archive: set) -> bool:
+    """Whether a candidate is archive (demoted) rather than curated memory.
+
+    Archive is a matter of provenance, not of wing. A drawer counts when it
+    sits in an archive wing OR was mined from a conversation transcript
+    (``ingest_mode`` in :data:`ARCHIVE_INGEST_MODES`, carried on each
+    candidate as ``_ingest_mode``).
+    Wing alone stopped working on 2026-10-19: the wings split moved ~180k
+    transcript drawers out of ``sessions`` into their project wings, and every
+    transcript mined since is filed there directly. By 2026-11-26 365k of the
+    palace's 411k drawers were transcripts and none was demoted, so curated
+    drawers lost the top 10 to them, filtered and unfiltered alike.
+
+    An empty archive set (``MEMPALACE_ARCHIVE_WINGS=""``) still turns the
+    whole mechanism off, transcripts included.
+    """
+    if not archive:
+        return False
+    return hit.get("wing") in archive or hit.get("_ingest_mode") in ARCHIVE_INGEST_MODES
+
+
 ARCHIVE_PENALTY_ENV = "MEMPALACE_ARCHIVE_RANK_PENALTY"
 ARCHIVE_PENALTY_DEFAULT = 0.75
 
 
 def archive_rank_penalty() -> float:
-    """Score multiplier applied to archive-wing candidates. 1.0 disables it.
+    """Score multiplier applied to archive candidates (:func:`_is_archive_hit`).
+
+    1.0 disables it.
 
     A multiplier rather than a filter or a hard tier, deliberately. A hard tier
     ("curated always outranks archive") is easy to justify against the golden
@@ -2284,7 +2324,7 @@ def search_memories(
         # filtering. Taking only ours would silently under-fetch under a date
         # window; taking only theirs would reintroduce the archive demotion gap.
         vector_fetch_n = max(
-            _vector_candidate_count(n_results, wing),
+            _vector_candidate_count(n_results),
             date_pool_size if date_window_active else 0,
         )
         dkwargs = {
@@ -2392,6 +2432,8 @@ def search_memories(
             "_source_file_full": source,
             "_chunk_index": meta.get("chunk_index"),
             "_parent_drawer_id": meta.get("parent_drawer_id"),
+            # Provenance for the archive demotion (_is_archive_hit).
+            "_ingest_mode": meta.get("ingest_mode"),
         }
         if closet_preview:
             entry["closet_preview"] = closet_preview
