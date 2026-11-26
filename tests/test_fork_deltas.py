@@ -1002,3 +1002,23 @@ def test_the_stop_hook_counts_grok_prompts_under_the_fork_recipe(tmp_path, monke
         "the other rule set would resume"
     )
     assert hooks_cli._new_count_state() == {"count": 0}
+
+
+def test_kg_lock_waits_stay_short_enough_for_the_palace_lock():
+    """Delta: the KG keeps a 10s busy_timeout and a 5s retry budget.
+
+    Upstream b2ef8fed set 60s and 20s (~80s for one stuck KG write). A daemon
+    batch runs kg-add under the palace lock, and short writers wait only 10s
+    for that lock, so an 80s KG stall refuses every diary checkpoint behind it.
+    Nothing else fails: the suite stays green at upstream's values.
+    """
+    import mempalace.knowledge_graph as kg_module
+
+    assert kg_module._BUSY_TIMEOUT_S == 10, (
+        f"FORK DELTA REVERTED: KG busy_timeout is {kg_module._BUSY_TIMEOUT_S}s, not 10s"
+    )
+    assert kg_module._RETRY_BUDGET_S == 5.0, (
+        f"FORK DELTA REVERTED: KG retry budget is {kg_module._RETRY_BUDGET_S}s, not 5s"
+    )
+    # A lock error that surfaced only after a full busy wait is never retried.
+    assert kg_module._RETRY_BUDGET_S < kg_module._BUSY_TIMEOUT_S
