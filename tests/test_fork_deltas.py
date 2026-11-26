@@ -61,6 +61,12 @@ Register:
     so nothing fails: with any one gone, ``memp status`` on a levels palace
     goes back to ~28 s and each transcript ingest to ~90 s, and the daemon
     queue backs up behind them.
+24. A conversation re-mine sees every wing (``palace.file_already_mined``,
+    ``prefetch_mined_set``, ``_source_file_delete_ids``): one live copy per
+    transcript, in the wing it was last mined into. Upstream daef4782 scopes
+    both completeness and the prune to the destination wing, which re-mines
+    every transcript with a curated move and keeps a second live copy of every
+    transcript whose derived wing changed.
 """
 
 from __future__ import annotations
@@ -973,3 +979,49 @@ def test_a_logical_drawer_lookup_seeks_both_parent_indexes(tmp_path):
     )
     for index in ("idx_documents_parent_drawer_id", "idx_documents_parent_entry_id"):
         assert index in plan, f"FORK DELTA REVERTED: get-drawer no longer seeks {index}: {plan}"
+
+
+def test_a_transcript_keeps_one_live_copy_across_wings(tmp_path, monkeypatch):
+    """Upstream daef4782 scopes a conversation re-mine to the destination wing:
+    other wings' rows neither count toward "already mined" nor get pruned.
+
+    Ours sees every wing. A transcript's wing is derived per pass (cwd,
+    ``.palace-wing`` pins, the worktree fix in delta 4), and curation moves
+    drawers between wings keeping their ids. Re-mining is how a transcript
+    follows its current wing, and the old rows are journaled before the prune.
+    Upstream's scope would re-mine once every transcript with a moved drawer
+    and leave a second live copy of every transcript whose wing changed.
+    """
+    from mempalace.convo_miner import mine_convos
+    from mempalace.palace import get_collection
+
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    source = convos / "chat.txt"
+    source.write_text(
+        "> What is memory?\nMemory is persistence.\n\n> Why?\nIt enables continuity.\n",
+        encoding="utf-8",
+    )
+    palace = str(tmp_path / "palace")
+
+    def wings():
+        rows = get_collection(palace).get(include=["metadatas"])
+        return sorted({m["wing"] for m in rows["metadatas"]})
+
+    mine_convos(str(convos), palace, wing="first")
+    mine_convos(str(convos), palace, wing="second")
+    assert wings() == ["first"], (
+        "FORK DELTA REVERTED: an unchanged transcript mined in another wing was "
+        "filed again; completeness is scoped to the destination wing."
+    )
+
+    with open(source, "a", encoding="utf-8") as f:
+        f.write("> And then?\nIt grew.\n")
+    stat = source.stat()
+    os.utime(source, (stat.st_atime, stat.st_mtime + 5))
+    mine_convos(str(convos), palace, wing="second")
+    assert wings() == ["second"], (
+        "FORK DELTA REVERTED: a re-mine into a new wing left the old wing's rows "
+        "live; the prune is scoped to the destination wing."
+    )
