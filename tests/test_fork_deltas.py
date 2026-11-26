@@ -61,6 +61,12 @@ Register:
     so nothing fails: with any one gone, ``memp status`` on a levels palace
     goes back to ~28 s and each transcript ingest to ~90 s, and the daemon
     queue backs up behind them.
+24. Stop-hook count rules (``hooks_cli._count_entry``, ``_COUNT_RECIPE``): one
+    counter that also counts Grok ``chat_history.jsonl`` prompts, under the
+    fork recipe ``human-messages/xdev-1``. Upstream's cursor port (2812973f)
+    splits Codex into two counters, counts ``response_item`` and has no Grok
+    branch. A merge that takes upstream's ``_count_entry`` and its test oracle
+    stays green, and every Grok session stops reaching ``SAVE_INTERVAL``.
 """
 
 from __future__ import annotations
@@ -973,3 +979,26 @@ def test_a_logical_drawer_lookup_seeks_both_parent_indexes(tmp_path):
     )
     for index in ("idx_documents_parent_drawer_id", "idx_documents_parent_entry_id"):
         assert index in plan, f"FORK DELTA REVERTED: get-drawer no longer seeks {index}: {plan}"
+
+
+def test_the_stop_hook_counts_grok_prompts_under_the_fork_recipe(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(hooks_cli, "STATE_DIR", tmp_path / "hook_state")
+    monkeypatch.setattr(hooks_cli, "_palace_root_exists", lambda: True)
+    lines = [
+        {"type": "user", "prompt_index": 0, "content": [{"type": "text", "text": "a"}]},
+        {"type": "user", "synthetic_reason": "reminder", "prompt_index": 1, "content": "r"},
+        {"type": "user", "content": "preamble"},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "codex"}},
+    ]
+    f = tmp_path / "chat_history.jsonl"
+    f.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert hooks_cli._count_human_messages(str(f)) == 2, (
+        "FORK DELTA REVERTED: the Stop hook no longer counts a Grok prompt (or Codex event)"
+    )
+    assert hooks_cli._COUNT_RECIPE == "human-messages/xdev-1", (
+        "FORK DELTA REVERTED: the count recipe is upstream's; a cursor written under "
+        "the other rule set would resume"
+    )
+    assert hooks_cli._new_count_state() == {"count": 0}
