@@ -35,10 +35,15 @@ Usage:
     kg.invalidate("Max", "has_issue", "sports_injury", ended="2026-02-15")
 """
 
+import contextlib
+import functools
 import json
+import logging
 import os
+import random
 import sqlite3
 import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -47,7 +52,83 @@ from .ids import make_triple_id
 from . import levels as _levels
 
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_KG_PATH = os.path.expanduser("~/.mempalace/knowledge_graph.sqlite3")
+
+# SQLite's busy_timeout for the KG connection, in seconds: how long one
+# statement waits for a peer process to release the write lock.
+#
+# Fork delta (tests/test_fork_deltas.py): upstream b2ef8fed raised this to 60s
+# with a 20s retry budget, so one stuck KG write could take ~80s. Here a KG
+# write can run inside a daemon batch that already holds the palace lock, and
+# every short writer (diary checkpoints, add-drawer) waits only 10s for that
+# lock. So the KG keeps its old 10s wait, and the budget is short enough that
+# a lock error which surfaced after a full busy wait is never retried: worst
+# case ~_RETRY_BUDGET_S + _BUSY_TIMEOUT_S (~15s). Fast SQLITE_BUSY errors, the
+# case the retry exists for, still get every attempt (their backoff sums to
+# under 5s). BEGIN IMMEDIATE is what makes busy_timeout apply at all; the
+# length of the wait was never the fix.
+_BUSY_TIMEOUT_S = 10
+# Wall-time budget for starting another _sqlite_retry attempt. A retry is
+# only started while the call has spent less than this, so one KG call is
+# bounded by about _RETRY_BUDGET_S + _BUSY_TIMEOUT_S even when a peer holds
+# the lock forever. Without it, six attempts that each wait out the full
+# busy_timeout would stall the caller six times over.
+_RETRY_BUDGET_S = 5.0
+
+
+def _sqlite_retry(max_retries=5, base_delay=0.1, max_delay=5.0, max_elapsed=None):
+    """Retry on ``sqlite3.OperationalError`` caused by database locking.
+
+    When several processes share one SQLite file (on the Mini: the write
+    daemon, the :4109 API, ``memp kg-add`` and session hooks), the
+    connection's ``busy_timeout`` absorbs most contention. This decorator is
+    the safety net for the rare case where ``busy_timeout`` itself expires,
+    typically during a long WAL checkpoint.
+
+    Only errors whose message mentions "locked" or "busy" are retried. Other
+    ``OperationalError`` variants (corrupt database, disk full, missing table)
+    propagate immediately so real faults are not masked by a retry loop.
+
+    ``max_elapsed`` (default ``_RETRY_BUDGET_S``, read at call time) caps
+    the wall time after which no further attempt is started: a lock error
+    that only surfaced after a full ``busy_timeout`` wait is not retried
+    into another full wait.
+    """
+
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exc = None
+            budget = _RETRY_BUDGET_S if max_elapsed is None else max_elapsed
+            started = time.monotonic()
+            for attempt in range(max_retries + 1):
+                try:
+                    return func(*args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" not in msg and "busy" not in msg:
+                        raise
+                    last_exc = exc
+                    if attempt < max_retries:
+                        delay = min(base_delay * (2**attempt), max_delay)
+                        sleep_time = delay + delay * 0.5 * random.random()
+                        if time.monotonic() - started + sleep_time >= budget:
+                            break
+                        logger.warning(
+                            "SQLite locked in %s (attempt %d/%d), retrying in %.2fs",
+                            func.__name__,
+                            attempt + 1,
+                            max_retries,
+                            sleep_time,
+                        )
+                        time.sleep(sleep_time)
+            raise last_exc
+
+        return wrapper
+
+    return decorator
 
 
 def _is_date_only_temporal(value: str) -> bool:
@@ -148,6 +229,7 @@ class KnowledgeGraph:
         self._lock = threading.Lock()
         self._init_db()
 
+    @_sqlite_retry()
     def _init_db(self):
         conn = self._conn()
         conn.executescript("""
@@ -197,20 +279,52 @@ class KnowledgeGraph:
         is missing.
         """
         existing = {row["name"] for row in conn.execute("PRAGMA table_info(triples)")}
-        if "source_drawer_id" not in existing:
-            conn.execute("ALTER TABLE triples ADD COLUMN source_drawer_id TEXT")
-        if "adapter_name" not in existing:
-            conn.execute("ALTER TABLE triples ADD COLUMN adapter_name TEXT")
-        if "access" not in existing:
-            # Access level of the session that wrote the fact (levels.py);
-            # NULL = written before levels, read as team.
-            conn.execute("ALTER TABLE triples ADD COLUMN access INTEGER")
+        # Access level of the session that wrote the fact (levels.py);
+        # NULL = written before levels, read as team.
+        for column, decl in (
+            ("source_drawer_id", "TEXT"),
+            ("adapter_name", "TEXT"),
+            ("access", "INTEGER"),
+        ):
+            if column in existing:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE triples ADD COLUMN {column} {decl}")
+            except sqlite3.OperationalError as exc:
+                # Two processes opening an old KG at once both see the column
+                # missing; the loser's ALTER finds it already added.
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     def _conn(self):
         if self._connection is None:
-            self._connection = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
-            self._connection.execute("PRAGMA journal_mode=WAL")
-            self._connection.row_factory = sqlite3.Row
+            # timeout= sets SQLite's busy_timeout: how long a writer waits for
+            # a peer process to release the write lock before raising
+            # "database is locked" (see _BUSY_TIMEOUT_S for why it is short).
+            conn = sqlite3.connect(self.db_path, timeout=_BUSY_TIMEOUT_S, check_same_thread=False)
+            # Publish only a fully configured connection. The pragmas below
+            # can raise "database is locked"; a connection cached before that
+            # would be reused by the _sqlite_retry attempt without row_factory.
+            try:
+                # Take transaction control away from sqlite3: it opens a
+                # transaction only on the first DML statement, which leaves a
+                # read-then-write block (invalidate, supersede) reading OUTSIDE
+                # the write lock. ``_write_txn`` issues BEGIN IMMEDIATE
+                # explicitly so the whole read-modify-write is serialized
+                # against peer processes.
+                conn.isolation_level = None
+                conn.execute("PRAGMA journal_mode=WAL")
+                # Bound WAL growth so readers in other processes never have to
+                # walk an unbounded WAL, and so the -wal file is truncated back
+                # down after a checkpoint instead of staying at its high-water
+                # mark.
+                conn.execute("PRAGMA wal_autocheckpoint=1000")
+                conn.execute("PRAGMA journal_size_limit=67108864")
+                conn.row_factory = sqlite3.Row
+            except BaseException:
+                conn.close()
+                raise
+            self._connection = conn
         return self._connection
 
     # Access levels: a fact is as private as the drawer it came from. The
@@ -277,6 +391,20 @@ class KnowledgeGraph:
                 self._connection.close()
                 self._connection = None
 
+    def __del__(self):
+        """Best-effort close for instances dropped without ``close()``.
+
+        Deliberately not an ``atexit`` registration: that would keep a strong
+        reference to every instance until interpreter exit, which is how
+        short-lived callers (fact_checker) used to pin a SQLite handle open
+        for the life of the process.
+        """
+        try:
+            if self._connection is not None:
+                self._connection.close()
+        except Exception:
+            pass
+
     def __enter__(self):
         """Allow KnowledgeGraph to be used as a context manager."""
         return self
@@ -286,24 +414,62 @@ class KnowledgeGraph:
         self.close()
         return False
 
+    @contextlib.contextmanager
+    def _write_txn(self):
+        """Run a block inside a ``BEGIN IMMEDIATE`` transaction.
+
+        IMMEDIATE, not DEFERRED, and explicit rather than left to sqlite3's
+        implicit BEGIN, for two reasons:
+
+        * A DEFERRED transaction acquires its write lock on the first write.
+          Any validating SELECT before that write therefore reads outside the
+          lock, so a peer process can insert or close a row between the check
+          and the UPDATE, which is how a concurrent ``invalidate`` could write
+          a ``valid_to`` earlier than a row's ``valid_from`` and produce an
+          interval invisible to every KG query.
+        * SQLite raises SQLITE_BUSY immediately, without consulting
+          busy_timeout, when a read transaction fails to upgrade to a write.
+          Taking the write lock up front is the case busy_timeout covers.
+        """
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            # COMMIT is inside the try on purpose. It can fail in its own
+            # right (SQLITE_BUSY during a WAL checkpoint), and a commit that
+            # raises leaves the transaction open. The next _sqlite_retry
+            # attempt would then hit "cannot start a transaction within a
+            # transaction", which is not a lock error, so the retry gives up
+            # and reports that instead of the contention it exists to absorb.
+            # rollback() is a no-op when nothing is open, so this is safe on
+            # every path. A rollback that itself fails must not replace the
+            # original error: _sqlite_retry decides on that error's message.
+            try:
+                conn.rollback()
+            except Exception:
+                logger.warning("KG rollback failed after a write error", exc_info=True)
+            raise
+
     def _entity_id(self, name: str) -> str:
         return name.lower().replace(" ", "_").replace("'", "")
 
     # ── Write operations ──────────────────────────────────────────────────
 
+    @_sqlite_retry()
     def add_entity(self, name: str, entity_type: str = "unknown", properties: dict = None):
         """Add or update an entity node."""
         eid = self._entity_id(name)
         props = json.dumps(properties or {})
-        with self._lock:
-            conn = self._conn()
-            with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?, ?, ?, ?)",
-                    (eid, name, entity_type, props),
-                )
+        with self._lock, self._write_txn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO entities (id, name, type, properties) VALUES (?, ?, ?, ?)",
+                (eid, name, entity_type, props),
+            )
         return eid
 
+    @_sqlite_retry()
     def add_triple(
         self,
         subject: str,
@@ -352,66 +518,38 @@ class KnowledgeGraph:
         pred = predicate.lower().replace(" ", "_")
 
         # Auto-create entities if they don't exist
-        with self._lock:
-            conn = self._conn()
-            with conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
-                    (sub_id, subject),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
-                    (obj_id, obj),
-                )
+        with self._lock, self._write_txn() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
+                (sub_id, subject),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
+                (obj_id, obj),
+            )
 
-                # Check for existing identical triple
-                existing = conn.execute(
-                    "SELECT id FROM triples WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (sub_id, pred, obj_id),
-                ).fetchone()
-                if existing:
-                    return existing["id"]  # Already exists and still valid
+            # Check for existing identical triple
+            existing = conn.execute(
+                "SELECT id FROM triples WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (sub_id, pred, obj_id),
+            ).fetchone()
+            if existing:
+                return existing["id"]  # Already exists and still valid
 
-                # An identical closed assertion is a replay, not a new fact.
-                # The open-row check above only deduplicates open triples, so
-                # retrying a historical (closed) assertion after an
-                # interruption used to insert a second row with a new ID.
-                # Different intervals or provenance stay distinguishable.
-                if valid_to is not None:
-                    replayed = conn.execute(
-                        """SELECT id FROM triples
-                        WHERE subject=? AND predicate=? AND object=?
-                          AND valid_from IS ? AND valid_to IS ?
-                          AND confidence IS ? AND source_closet IS ?
-                          AND source_file IS ? AND source_drawer_id IS ?
-                          AND adapter_name IS ?""",
-                        (
-                            sub_id,
-                            pred,
-                            obj_id,
-                            valid_from,
-                            valid_to,
-                            confidence,
-                            source_closet,
-                            source_file,
-                            source_drawer_id,
-                            adapter_name,
-                        ),
-                    ).fetchone()
-                    if replayed:
-                        return replayed["id"]  # Identical closed assertion already stored
-
-                triple_id = make_triple_id(
-                    sub_id, pred, obj_id, valid_from, datetime.now().isoformat()
-                )
-                conn.execute(
-                    """INSERT INTO triples (
-                        id, subject, predicate, object, valid_from, valid_to,
-                        confidence, source_closet, source_file,
-                        source_drawer_id, adapter_name
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            # An identical closed assertion is a replay, not a new fact.
+            # The open-row check above only deduplicates open triples, so
+            # retrying a historical (closed) assertion after an
+            # interruption used to insert a second row with a new ID.
+            # Different intervals or provenance stay distinguishable.
+            if valid_to is not None:
+                replayed = conn.execute(
+                    """SELECT id FROM triples
+                    WHERE subject=? AND predicate=? AND object=?
+                      AND valid_from IS ? AND valid_to IS ?
+                      AND confidence IS ? AND source_closet IS ?
+                      AND source_file IS ? AND source_drawer_id IS ?
+                      AND adapter_name IS ?""",
                     (
-                        triple_id,
                         sub_id,
                         pred,
                         obj_id,
@@ -423,10 +561,35 @@ class KnowledgeGraph:
                         source_drawer_id,
                         adapter_name,
                     ),
-                )
-                self._stamp_access(conn, triple_id)
-                return triple_id
+                ).fetchone()
+                if replayed:
+                    return replayed["id"]  # Identical closed assertion already stored
 
+            triple_id = make_triple_id(sub_id, pred, obj_id, valid_from, datetime.now().isoformat())
+            conn.execute(
+                """INSERT INTO triples (
+                    id, subject, predicate, object, valid_from, valid_to,
+                    confidence, source_closet, source_file,
+                    source_drawer_id, adapter_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    triple_id,
+                    sub_id,
+                    pred,
+                    obj_id,
+                    valid_from,
+                    valid_to,
+                    confidence,
+                    source_closet,
+                    source_file,
+                    source_drawer_id,
+                    adapter_name,
+                ),
+            )
+            self._stamp_access(conn, triple_id)
+            return triple_id
+
+    @_sqlite_retry()
     def invalidate(self, subject: str, predicate: str, obj: str, ended: str = None):
         """Mark a relationship as no longer valid (set valid_to date/time)."""
         sub_id = self._entity_id(subject)
@@ -434,31 +597,30 @@ class KnowledgeGraph:
         pred = predicate.lower().replace(" ", "_")
         ended = sanitize_iso_temporal(ended or date.today().isoformat(), "ended")
 
-        with self._lock:
-            conn = self._conn()
-            with conn:
-                rows = conn.execute(
-                    "SELECT id, valid_from FROM triples "
-                    "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (sub_id, pred, obj_id),
-                ).fetchall()
+        with self._lock, self._write_txn() as conn:
+            rows = conn.execute(
+                "SELECT id, valid_from FROM triples "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (sub_id, pred, obj_id),
+            ).fetchall()
 
-                for row in rows:
-                    valid_from = row["valid_from"]
-                    if valid_from is not None and _temporal_end_key(ended) < _temporal_start_key(
-                        valid_from
-                    ):
-                        raise ValueError(
-                            f"valid_to={ended!r} is before valid_from={valid_from!r}; "
-                            "an inverted interval would be invisible to every KG query"
-                        )
+            for row in rows:
+                valid_from = row["valid_from"]
+                if valid_from is not None and _temporal_end_key(ended) < _temporal_start_key(
+                    valid_from
+                ):
+                    raise ValueError(
+                        f"valid_to={ended!r} is before valid_from={valid_from!r}; "
+                        "an inverted interval would be invisible to every KG query"
+                    )
 
-                conn.execute(
-                    "UPDATE triples SET valid_to=? "
-                    "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (ended, sub_id, pred, obj_id),
-                )
+            conn.execute(
+                "UPDATE triples SET valid_to=? "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (ended, sub_id, pred, obj_id),
+            )
 
+    @_sqlite_retry()
     def supersede(
         self,
         subject: str,
@@ -507,80 +669,77 @@ class KnowledgeGraph:
         new_id = self._entity_id(new_obj)
         pred = predicate.lower().replace(" ", "_")
 
-        with self._lock:
-            conn = self._conn()
-            with conn:
-                # Only create entities we actually open a fact for. old_obj is
-                # matched by id in the UPDATE below whether or not its row
-                # exists, so inserting it would just orphan an entity when no
-                # open old fact is present (the degrade-to-add path).
-                for name, eid in ((subject, sub_id), (new_obj, new_id)):
-                    conn.execute(
-                        "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
-                        (eid, name),
+        with self._lock, self._write_txn() as conn:
+            # Only create entities we actually open a fact for. old_obj is
+            # matched by id in the UPDATE below whether or not its row
+            # exists, so inserting it would just orphan an entity when no
+            # open old fact is present (the degrade-to-add path).
+            for name, eid in ((subject, sub_id), (new_obj, new_id)):
+                conn.execute(
+                    "INSERT OR IGNORE INTO entities (id, name) VALUES (?, ?)",
+                    (eid, name),
+                )
+
+            # Reject a boundary that precedes the old fact's start — an
+            # inverted interval would be invisible to every KG query.
+            rows = conn.execute(
+                "SELECT valid_from FROM triples "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (sub_id, pred, old_id),
+            ).fetchall()
+            for row in rows:
+                valid_from = row["valid_from"]
+                if valid_from is not None and _temporal_end_key(boundary) < _temporal_start_key(
+                    valid_from
+                ):
+                    raise ValueError(
+                        f"at={boundary!r} is before valid_from={valid_from!r}; "
+                        "an inverted interval would be invisible to every KG query"
                     )
 
-                # Reject a boundary that precedes the old fact's start — an
-                # inverted interval would be invisible to every KG query.
-                rows = conn.execute(
-                    "SELECT valid_from FROM triples "
-                    "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (sub_id, pred, old_id),
-                ).fetchall()
-                for row in rows:
-                    valid_from = row["valid_from"]
-                    if valid_from is not None and _temporal_end_key(boundary) < _temporal_start_key(
-                        valid_from
-                    ):
-                        raise ValueError(
-                            f"at={boundary!r} is before valid_from={valid_from!r}; "
-                            "an inverted interval would be invisible to every KG query"
-                        )
+            # Close the open old fact at the shared boundary.
+            conn.execute(
+                "UPDATE triples SET valid_to=? "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (boundary, sub_id, pred, old_id),
+            )
 
-                # Close the open old fact at the shared boundary.
-                conn.execute(
-                    "UPDATE triples SET valid_to=? "
-                    "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (boundary, sub_id, pred, old_id),
-                )
+            # Open the successor at the same instant (idempotent if already open).
+            existing = conn.execute(
+                "SELECT id FROM triples "
+                "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
+                (sub_id, pred, new_id),
+            ).fetchone()
+            if existing:
+                return existing["id"]
 
-                # Open the successor at the same instant (idempotent if already open).
-                existing = conn.execute(
-                    "SELECT id FROM triples "
-                    "WHERE subject=? AND predicate=? AND object=? AND valid_to IS NULL",
-                    (sub_id, pred, new_id),
-                ).fetchone()
-                if existing:
-                    return existing["id"]
-
-                triple_id = make_triple_id(
-                    sub_id, pred, new_id, boundary, datetime.now().isoformat()
-                )
-                conn.execute(
-                    """INSERT INTO triples (
-                        id, subject, predicate, object, valid_from, valid_to,
-                        confidence, source_closet, source_file,
-                        source_drawer_id, adapter_name
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        triple_id,
-                        sub_id,
-                        pred,
-                        new_id,
-                        boundary,
-                        None,
-                        confidence,
-                        source_closet,
-                        source_file,
-                        source_drawer_id,
-                        adapter_name,
-                    ),
-                )
-                self._stamp_access(conn, triple_id)
-                return triple_id
+            triple_id = make_triple_id(sub_id, pred, new_id, boundary, datetime.now().isoformat())
+            conn.execute(
+                """INSERT INTO triples (
+                    id, subject, predicate, object, valid_from, valid_to,
+                    confidence, source_closet, source_file,
+                    source_drawer_id, adapter_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    triple_id,
+                    sub_id,
+                    pred,
+                    new_id,
+                    boundary,
+                    None,
+                    confidence,
+                    source_closet,
+                    source_file,
+                    source_drawer_id,
+                    adapter_name,
+                ),
+            )
+            self._stamp_access(conn, triple_id)
+            return triple_id
 
     # ── Query operations ──────────────────────────────────────────────────
 
+    @_sqlite_retry()
     def query_entity(self, name: str, as_of: str = None, direction: str = "outgoing"):
         """
         Get all relationships for an entity.
@@ -650,6 +809,7 @@ class KnowledgeGraph:
 
         return results
 
+    @_sqlite_retry()
     def query_relationship(self, predicate: str, as_of: str = None):
         """Get all triples with a given relationship type."""
         as_of = sanitize_iso_temporal(as_of, "as_of")
@@ -687,6 +847,7 @@ class KnowledgeGraph:
                 )
         return results
 
+    @_sqlite_retry()
     def timeline(self, entity_name: str = None):
         """Get all facts in chronological order, optionally filtered by entity."""
         with self._lock:
@@ -750,6 +911,7 @@ class KnowledgeGraph:
         ),
     }
 
+    @_sqlite_retry()
     def dump_rows(self, table: str, after_rowid: int = 0, limit: int = 500) -> list:
         """Page KG rows in rowid order for snapshot replication.
 
@@ -771,6 +933,7 @@ class KnowledgeGraph:
             ).fetchall()
         return [dict(row) | {"_rowid": row["rowid"]} for row in rows]
 
+    @_sqlite_retry()
     def apply_row(self, table: str, row: dict) -> None:
         """Fold one replicated KG row in, keyed by id (INSERT OR REPLACE).
 
@@ -783,15 +946,14 @@ class KnowledgeGraph:
         if not row.get("id"):
             raise ValueError("replicated row is missing 'id'")
         values = [row.get(col) for col in columns]
-        with self._lock:
-            conn = self._conn()
-            with conn:
-                conn.execute(
-                    f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
-                    f"VALUES ({', '.join('?' for _ in columns)})",
-                    values,
-                )
+        with self._lock, self._write_txn() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                values,
+            )
 
+    @_sqlite_retry()
     def stats(self):
         if _levels.filter_needed():
             return self._stats_visible()

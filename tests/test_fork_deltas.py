@@ -973,3 +973,23 @@ def test_a_logical_drawer_lookup_seeks_both_parent_indexes(tmp_path):
     )
     for index in ("idx_documents_parent_drawer_id", "idx_documents_parent_entry_id"):
         assert index in plan, f"FORK DELTA REVERTED: get-drawer no longer seeks {index}: {plan}"
+
+
+def test_kg_lock_waits_stay_short_enough_for_the_palace_lock():
+    """Delta: the KG keeps a 10s busy_timeout and a 5s retry budget.
+
+    Upstream b2ef8fed set 60s and 20s (~80s for one stuck KG write). A daemon
+    batch runs kg-add under the palace lock, and short writers wait only 10s
+    for that lock, so an 80s KG stall refuses every diary checkpoint behind it.
+    Nothing else fails: the suite stays green at upstream's values.
+    """
+    import mempalace.knowledge_graph as kg_module
+
+    assert kg_module._BUSY_TIMEOUT_S == 10, (
+        f"FORK DELTA REVERTED: KG busy_timeout is {kg_module._BUSY_TIMEOUT_S}s, not 10s"
+    )
+    assert kg_module._RETRY_BUDGET_S == 5.0, (
+        f"FORK DELTA REVERTED: KG retry budget is {kg_module._RETRY_BUDGET_S}s, not 5s"
+    )
+    # A lock error that surfaced only after a full busy wait is never retried.
+    assert kg_module._RETRY_BUDGET_S < kg_module._BUSY_TIMEOUT_S
