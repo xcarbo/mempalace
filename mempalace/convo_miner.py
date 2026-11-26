@@ -249,8 +249,9 @@ def _register_file(
     ``prefetch_content_hashes``) — stamping it here means the next run skips
     it via the cheap mtime check instead of re-normalizing and re-hashing it.
 
-    ``source_mtime`` is the mtime from the read when there was one. Only a file
-    that could not be read at all falls back to a stat here.
+    ``source_mtime`` is the mtime from the read when there was one. A file that
+    was read but could not be parsed falls back to a stat here. A file that
+    could not be read is never registered, so the next mine retries it.
     """
     if source_mtime is None:
         try:
@@ -1124,9 +1125,11 @@ def _normalize_convo_conversations(
 ) -> Optional[tuple[list, float]]:
     """Normalize a transcript file into its individual conversations,
     registering it as filed when there's nothing worth mining. Returns None
-    when the caller should skip the file (normalize failed, or the normalized
-    content is only whitespace). A short transcript is still mined: the
-    chunker keeps text below the min chunk size rather than dropping it.
+    when the caller should skip the file (the read failed, normalize failed,
+    or the normalized content is only whitespace). Only a read failure is
+    left unregistered, so the next mine retries it. A short transcript is
+    still mined: the chunker keeps text below the min chunk size rather than
+    dropping it.
 
     On success the second item is the mtime from the same ``fstat`` as the
     read. Callers stamp that value; they must not stat the file again.
@@ -1140,7 +1143,26 @@ def _normalize_convo_conversations(
     try:
         conversations, source_mtime = normalize_conversations_with_mtime(str(filepath))
         conversations = [c for c in conversations if c]
-    except (OSError, ValueError):
+    except OSError as exc:
+        # Nothing was read, so nothing is registered (upstream c984df24,
+        # 8b2deb04). The scan already opened this file, so this is a failure
+        # after that: an I/O error mid-read, or a file swapped for a symlink
+        # or grown past the size cap in between. A sentinel here stamps the
+        # file's current mtime and the next mine skips it as filed, so the
+        # transcript's new text is lost until the file next changes, which a
+        # finished session never does. The stored drawers stay as they are,
+        # and the next pass retries.
+        try:
+            print(
+                f"  ! [skip] {filepath}: {exc}; source remains eligible for retry",
+                file=sys.stderr,
+            )
+        except OSError:
+            # A detached hook's closed stderr must not end the whole mine.
+            pass
+        logger.debug("Transcript read failed for %s", filepath, exc_info=True)
+        return None
+    except ValueError:
         if not dry_run:
             _register_file(collection, source_file, wing, agent, extract_mode)
         return None
