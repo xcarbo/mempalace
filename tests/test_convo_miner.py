@@ -1606,3 +1606,97 @@ def test_a_content_hash_read_error_stops_the_mine(tmp_path, monkeypatch):
 
     with pytest.raises(MinedSetUnavailable):
         prefetch_content_hashes(Unreadable())
+
+
+# ---------------------------------------------------------------------------
+# Read failures stay eligible for retry (upstream c984df24, 8b2deb04)
+# ---------------------------------------------------------------------------
+
+
+def _palace_rows(palace):
+    """Read through mempalace's own opener: a second chromadb client held
+    across mines in this process trips the Rust bindings' disk I/O error."""
+    from mempalace.palace import get_collection
+
+    return get_collection(str(palace)).get(include=["documents", "metadatas"])
+
+
+def _row_snapshot(palace):
+    rows = _palace_rows(palace)
+    return sorted(zip(rows["ids"], rows["documents"]))
+
+
+@pytest.mark.parametrize("already_mined", [False, True], ids=["new", "existing"])
+def test_read_failure_retries_each_pass_and_recovers_without_source_change(
+    tmp_path, monkeypatch, capsys, already_mined
+):
+    """A transcript that cannot be read is not registered as filed.
+
+    The scan opens the file first, so this is a failure after that (an I/O
+    error mid-read, a file swapped or grown past the cap in between). Before:
+    the OSError branch wrote a registry sentinel stamped with the file's
+    current mtime, so the next pass skipped the file as filed and its new
+    text was lost until the file changed again. Now each pass retries,
+    the stored drawers are left alone, and the first readable pass files
+    the text with no edit to the source.
+    """
+    from mempalace import convo_miner
+
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    source = convos / "chat.txt"
+    source.write_text(_THREE_TURNS, encoding="utf-8")
+    palace = tmp_path / "palace"
+    if already_mined:
+        mine_convos(str(convos), str(palace), wing="test")
+        source.write_text(_THREE_TURNS + _LATE_APPEND, encoding="utf-8")
+        stat = source.stat()
+        os.utime(source, (stat.st_atime, stat.st_mtime + 5))
+        before = _row_snapshot(palace)
+    attempts = []
+
+    def unreadable(path):
+        attempts.append(path)
+        raise IOError(f"Could not read {path}: injected permission failure")
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(convo_miner, "normalize_conversations_with_mtime", unreadable)
+        for _ in range(2):
+            mine_convos(str(convos), str(palace), wing="test")
+            assert "source remains eligible for retry" in capsys.readouterr().err
+            if already_mined:
+                assert _row_snapshot(palace) == before
+            else:
+                assert _palace_rows(palace)["ids"] == []
+    assert len(attempts) == 2, "every pass must retry the unreadable source"
+
+    mine_convos(str(convos), str(palace), wing="test")
+    rows = _palace_rows(palace)
+    documents = "\n".join(rows["documents"])
+    assert "structured storage of the read" in documents
+    assert ("UNIQUE_LATE_TAIL" in documents) == already_mined
+    assert all(meta["room"] != "_registry" for meta in rows["metadatas"])
+
+
+def test_parse_failure_still_registers_the_source(tmp_path, monkeypatch):
+    """A file that was read but cannot be parsed fails the same way every
+    pass, so it is still registered and skipped until it changes."""
+    from mempalace import convo_miner
+
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    source = convos / "chat.txt"
+    source.write_text(_THREE_TURNS, encoding="utf-8")
+    palace = tmp_path / "palace"
+    calls = []
+
+    def unparseable(path):
+        calls.append(path)
+        raise ValueError("injected parse failure")
+
+    monkeypatch.setattr(convo_miner, "normalize_conversations_with_mtime", unparseable)
+    mine_convos(str(convos), str(palace), wing="test")
+    mine_convos(str(convos), str(palace), wing="test")
+    assert len(calls) == 1
+    metas = _palace_rows(palace)["metadatas"]
+    assert [meta["room"] for meta in metas] == ["_registry"]
