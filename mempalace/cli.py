@@ -2664,6 +2664,12 @@ def cmd_serve(args):
     # Build the child environment. Token rides in the env (never argv) so it
     # stays out of the process table.
     env = safe_child_env()
+    # The server is long-lived and mostly idle: one BLAS/OpenMP thread each.
+    # The child also caps itself when started as a module; this keeps the cap
+    # explicit for the Windows subprocess path. (upstream c201f709)
+    from ._blas_threads import cap_server_blas_threads
+
+    cap_server_blas_threads(env)
     env["MEMPALACE_PALACE_PATH"] = palace_path
     if backend:
         env["MEMPALACE_BACKEND"] = str(backend).strip().lower()

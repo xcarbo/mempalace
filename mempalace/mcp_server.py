@@ -43,6 +43,17 @@ except (OSError, AttributeError):
     pass
 sys.stdout = sys.stderr
 
+from ._blas_threads import cap_server_blas_threads, launched_as_console_script  # noqa: E402
+
+# ``python -m mempalace.mcp_server`` (and ``mempalace serve``, which starts it
+# that way) and the ``mempalace-mcp`` console script are long-lived servers:
+# cap their BLAS/OpenMP pools before the imports below load numpy. ``main()``
+# is too late, because this module is imported before it runs. A plain
+# ``import mempalace.mcp_server`` from a library or a test leaves the pools
+# alone. (upstream c201f709)
+if __name__ == "__main__" or launched_as_console_script("mempalace-mcp"):
+    cap_server_blas_threads()
+
 import argparse  # noqa: E402  (deferred until after stdio protection above)
 import contextlib  # noqa: E402
 import contextvars  # noqa: E402
