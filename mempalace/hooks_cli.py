@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, unquote
 
+from mempalace import transcript_cursor
 from mempalace._proc import safe_child_env
 from mempalace.config import MempalaceConfig
 from mempalace.write_routing import (
@@ -169,6 +170,9 @@ def _grok_human_text(entry) -> Optional[str]:
     prompts. Only a typed prompt carries ``prompt_index``; injected lines carry
     ``synthetic_reason`` instead, and the preamble carries neither. Returns
     ``None`` for anything that is not a human prompt.
+
+    The Stop-hook count uses this rule: a change here must bump
+    ``_COUNT_RECIPE``, or stored transcript cursors keep the old count.
     """
     if not isinstance(entry, dict) or entry.get("type") != "user":
         return None
@@ -182,8 +186,105 @@ def _grok_human_text(entry) -> Optional[str]:
     return content
 
 
+# Bump when the counting rules below (or _grok_human_text) change, so stored
+# cursors are recounted.
+# Fork recipe: one counter that sums Claude, pi, Codex event_msg and Grok
+# prompts (upstream splits Codex into two counters and counts response_item).
+_COUNT_RECIPE = "human-messages/xdev-1"
+_CURSOR_SUBDIR = "transcript_cursors"
+
+# A counted line always holds the exact string "user" (a role, or Grok's
+# ``"type": "user"``) or "user_message" (a Codex event type). JSON can spell
+# those only literally or with \u005f / \u006X / \u007X escapes, so a line with
+# none of the three is provably not counted and is never parsed.
+_USER_ESCAPE = re.compile(rb"\\u00[5-7]")
+
+
+def _may_count(line: bytes) -> bool:
+    return b'"user"' in line or b'"user_message"' in line or _USER_ESCAPE.search(line) is not None
+
+
+def _new_count_state() -> dict:
+    return {"count": 0}
+
+
+def _count_entry(state: dict, entry) -> None:
+    """Fold one parsed transcript record into the human-message counter."""
+    try:
+        msg = entry.get("message", {})
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                if "<command-message>" in content:
+                    return
+            elif isinstance(content, list):
+                text = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+                if "<command-message>" in text:
+                    return
+            state["count"] += 1
+        # Also handle Codex CLI transcript format
+        # {"type": "event_msg", "payload": {"type": "user_message", "message": "..."}}
+        elif entry.get("type") == "event_msg":
+            payload = entry.get("payload", {})
+            if isinstance(payload, dict) and payload.get("type") == "user_message":
+                msg_text = payload.get("message", "")
+                if isinstance(msg_text, str) and "<command-message>" not in msg_text:
+                    state["count"] += 1
+        # Grok chat_history.jsonl format
+        elif _grok_human_text(entry) is not None:
+            state["count"] += 1
+    except (AttributeError, TypeError):
+        # Non-dict records, or a list block whose "text" is not a string.
+        pass
+
+
+def _feed_count(state: dict, chunk: bytes) -> None:
+    for entry in transcript_cursor.iter_records(chunk, keep=_may_count):
+        _count_entry(state, entry)
+
+
+def _count_total(state: dict) -> int:
+    return state["count"]
+
+
+def _cursor_sidecar(path: Path) -> Path:
+    return STATE_DIR / _CURSOR_SUBDIR / transcript_cursor.sidecar_name(path)
+
+
+def _count_with_cursor(path: Path) -> int:
+    """Count via the stored cursor, parsing only what was appended since."""
+    sidecar = _cursor_sidecar(path)
+    previous = transcript_cursor.load_cursor(sidecar)
+    scan = transcript_cursor.advance(
+        path,
+        previous,
+        recipe=_COUNT_RECIPE,
+        initial_state=_new_count_state,
+        feed=_feed_count,
+    )
+    if scan is None:
+        return 0
+    if previous is not None and not scan.resumed:
+        _log(f"transcript cursor {scan.reason}; recounted {path.name}")
+    if scan.cursor != previous and _palace_root_exists():
+        try:
+            transcript_cursor.save_cursor(sidecar, scan.cursor)
+        except OSError as exc:
+            _log(f"WARNING: could not save transcript cursor: {exc}")
+    state = dict(scan.cursor.state)
+    if scan.tail:
+        # An unterminated last line still counts, but is not committed: the
+        # writer may be mid-line.
+        _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
 def _count_human_messages(transcript_path: str) -> int:
-    """Count human messages in a JSONL transcript, skipping command-messages."""
+    """Count human messages in a JSONL transcript, skipping command-messages.
+
+    Keeps a verified append cursor per transcript under ``hook_state/`` so a
+    Stop only parses the lines appended since the previous one.
+    """
     path = _validate_transcript_path(transcript_path)
     if path is None:
         if transcript_path:
@@ -191,41 +292,33 @@ def _count_human_messages(transcript_path: str) -> int:
         return 0
     if not path.is_file():
         return 0
-    count = 0
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                    msg = entry.get("message", {})
-                    if isinstance(msg, dict) and msg.get("role") == "user":
-                        content = msg.get("content", "")
-                        if isinstance(content, str):
-                            if "<command-message>" in content:
-                                continue
-                        elif isinstance(content, list):
-                            text = " ".join(
-                                b.get("text", "") for b in content if isinstance(b, dict)
-                            )
-                            if "<command-message>" in text:
-                                continue
-                        count += 1
-                    # Also handle Codex CLI transcript format
-                    # {"type": "event_msg", "payload": {"type": "user_message", "message": "..."}}
-                    elif entry.get("type") == "event_msg":
-                        payload = entry.get("payload", {})
-                        if isinstance(payload, dict) and payload.get("type") == "user_message":
-                            msg_text = payload.get("message", "")
-                            if isinstance(msg_text, str) and "<command-message>" not in msg_text:
-                                count += 1
-                    # Grok chat_history.jsonl format
-                    elif _grok_human_text(entry) is not None:
-                        count += 1
-                except (json.JSONDecodeError, AttributeError):
-                    pass
+        return _count_with_cursor(path)
     except OSError:
         return 0
-    return count
+    except Exception as exc:  # never let cursor bookkeeping break the hook
+        _log(f"WARNING: transcript cursor failed ({exc!r}); counting without it")
+    try:
+        scan = transcript_cursor.advance(
+            path, None, recipe=_COUNT_RECIPE, initial_state=_new_count_state, feed=_feed_count
+        )
+    except Exception:
+        return 0
+    if scan is None:
+        return 0
+    state = dict(scan.cursor.state)
+    _feed_count(state, scan.tail)
+    return _count_total(state)
+
+
+def _clear_transcript_cursor(transcript_path: str) -> None:
+    """Drop the stored count cursor for a transcript whose session ended."""
+    try:
+        path = _validate_transcript_path(transcript_path) if transcript_path else None
+        if path is not None:
+            _cursor_sidecar(path).unlink()
+    except (OSError, TypeError):
+        pass
 
 
 _state_dir_initialized = False
@@ -2077,6 +2170,7 @@ def hook_session_end(data: dict, harness: str):
     # Parse inside the try so a malformed payload (e.g. non-dict stdin that
     # makes _parse_harness_input raise) still runs the finally cleanup below.
     session_id = "unknown"
+    transcript_path = ""
     try:
         parsed = _parse_harness_input(data, harness)
         session_id = parsed["session_id"]
@@ -2149,6 +2243,7 @@ def hook_session_end(data: dict, harness: str):
         _output({})
     finally:
         _clear_session_last_save(session_id)
+        _clear_transcript_cursor(transcript_path)
 
 
 def hook_precompact(data: dict, harness: str):
