@@ -2681,6 +2681,9 @@ def tool_search(
         drawer_ids=[h.get("drawer_id") for h in hits],
         distances=[h.get("effective_distance") for h in hits],
         fallback=result.get("fallback"),
+        # Two-list search: hits are curated first, then transcripts; the
+        # counts let a log reader split drawer_ids back into the two lists.
+        lists=result.get("lists"),
     )
     return result
 
@@ -5561,7 +5564,7 @@ TOOLS = {
         "handler": tool_follow_tunnels,
     },
     "mempalace_search": {
-        "description": "Semantic search. Returns verbatim drawer content with similarity scores. IMPORTANT: 'query' must contain ONLY search keywords. Use 'context' for background. Results with cosine distance > max_distance are filtered out.",
+        "description": "Semantic search. Returns verbatim drawer content with similarity scores, as two lists in one 'results' array when 'layout' is 'two-list': saved notes first (kind='curated'), then transcript excerpts (kind='transcript'), each ranked alone and each up to 'limit' long; 'lists' gives the two counts. Any other layout is one list. IMPORTANT: 'query' must contain ONLY search keywords. Use 'context' for background. Results with cosine distance > max_distance are filtered out.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -5572,7 +5575,7 @@ TOOLS = {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max results (default 5)",
+                    "description": "Max results per list (default 5): up to this many saved notes plus up to this many transcript excerpts",
                     "minimum": 1,
                     "maximum": 100,
                 },

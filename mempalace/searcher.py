@@ -28,6 +28,7 @@ from .backends import (
 )
 from .config import MempalaceConfig, sqlite_read_uri
 from .date_window import filed_at_in_window, parse_window
+from .drawer_kind import CURATED, KINDS, TRANSCRIPT, kind_of, kind_where
 from .i18n import _canonical_lang, get_stopwords
 from .rerank import MAX_RERANK_POOL, annotate_rerank_scores, rerank_enabled
 from .retrieval_log import log_retrieval
@@ -423,6 +424,7 @@ def _hybrid_rank(
     bm25_weight: float = 0.4,
     metric: str = "cosine",
     stop_words: frozenset = frozenset(),
+    demote: bool = True,
 ) -> list:
     """Re-rank ``results`` by fusing vector similarity and BM25.
 
@@ -451,6 +453,9 @@ def _hybrid_rank(
     Mutates each result dict to add ``bm25_score`` (plus internal
     ``_fused_raw``/``_fused_score`` used by the second-stage rerank blend)
     and reorders the list in place. Returns the same list for convenience.
+
+    ``demote=False`` skips the archive demotion: two-list search ranks each
+    kind alone, so there is nothing to demote against.
     """
     if not results:
         return results
@@ -485,7 +490,7 @@ def _hybrid_rank(
 
     rrf_base = _rrf_base_scores(results, bm25_raw) if fusion_mode() == "rrf" else None
 
-    archive = archive_wings()
+    archive = archive_wings() if demote else set()
     penalty = archive_rank_penalty()
     scored = []
     for idx, (r, raw, norm) in enumerate(zip(results, bm25_raw, bm25_norm)):
@@ -945,7 +950,17 @@ def search(
     print(f"{'=' * 60}\n")
 
     seen_drawer_ids = []
+    two_list = result.get("layout") == SEARCH_LAYOUT_TWO
+    lists = result.get("lists") or {}
+    section = None
+    if two_list and not lists.get(CURATED):
+        print(f"  ## {_LIST_HEADINGS[CURATED]} (0)\n")
     for i, hit in enumerate(hits, 1):
+        # Two-list search: a heading before each list, so "what did we
+        # decide" and "where was it discussed" read apart (fork delta).
+        if two_list and hit.get("kind") != section:
+            section = hit.get("kind")
+            print(f"  ## {_LIST_HEADINGS.get(section, section)} ({lists.get(section, 0)})\n")
         sim = hit.get("similarity")
         bm25 = hit.get("bm25_score", 0.0)
         wing_name = hit.get("wing", "?")
@@ -971,6 +986,8 @@ def search(
         print()
         print(f"  {'-' * 56}")
 
+    if two_list and not lists.get(TRANSCRIPT):
+        print(f"  ## {_LIST_HEADINGS[TRANSCRIPT]} (0)\n")
     print()
     log_retrieval(
         "search",
@@ -983,6 +1000,7 @@ def search(
         returned=len(hits),
         drawer_ids=seen_drawer_ids,
         fallback=result.get("fallback"),
+        lists=lists or None,
     )
 
 
@@ -1393,6 +1411,7 @@ def _merge_bm25_union_candidates(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    kind=None,
 ) -> None:
     """Append top-K backend lexical candidates into ``hits`` in place.
 
@@ -1428,7 +1447,11 @@ def _merge_bm25_union_candidates(
     silently off for months, three different ways at once; a lane that
     dies must at least say so.
     """
-    where = build_where_filter(wing, room, source_file)
+    # ``kind`` (two-list search) restricts the lane to one kind's rows, so
+    # the lexical floor is spent on that list's candidates.
+    where = _and_where(
+        build_where_filter(wing, room, source_file), kind_where(kind) if kind else None
+    )
     try:
         lexical = drawers_col.lexical_search(
             query=query,
@@ -1577,6 +1600,7 @@ def _apply_candidate_strategy(
     source_file: str = None,
     since_dt=None,
     before_dt=None,
+    kind=None,
 ) -> "str | None":
     """Dispatch to the registered merger for ``strategy``.
 
@@ -1598,6 +1622,7 @@ def _apply_candidate_strategy(
         source_file=source_file,
         since_dt=since_dt,
         before_dt=before_dt,
+        kind=kind,
     )
 
 
@@ -1636,7 +1661,7 @@ def _minmax_norm(values: list) -> list:
     return [(v - lo) / (hi - lo) for v in values]
 
 
-def _blend_rerank(query: str, hits: list) -> list:
+def _blend_rerank(query: str, hits: list, demote: bool = True) -> list:
     """Second-stage rerank as a BLENDED signal, never a replacement.
 
     The original reranker sorted the pool by raw bi-encoder cosine alone,
@@ -1659,7 +1684,7 @@ def _blend_rerank(query: str, hits: list) -> list:
     rerank_norm = _minmax_norm([h["rerank_score"] for h in pool])
     fused_norm = _minmax_norm([h.get("_fused_raw", 0.0) for h in pool])
     weight = _rerank_blend_weight()
-    archive = archive_wings()
+    archive = archive_wings() if demote else set()
     penalty = archive_rank_penalty()
     scored = []
     for h, rr, fu in zip(pool, rerank_norm, fused_norm):
@@ -1692,10 +1717,18 @@ def _finalize_candidate_hits(
     stop_words: frozenset = frozenset(),
     since_dt=None,
     before_dt=None,
+    kind=None,
+    demote: bool = True,
 ) -> tuple:
     """Returns ``(hits, error, lexical_lane)`` — ``lexical_lane`` is
     ``"ok"`` / ``"failed"`` / ``"unsupported"`` when the union lane was in
-    play, ``None`` for pure-vector strategies."""
+    play, ``None`` for pure-vector strategies.
+
+    ``kind`` restricts the lexical lane to that kind and drops any candidate
+    of the other kind before ranking, whatever path brought it in (the
+    filter-fallback query post-filters wing/room/source_file only).
+    ``demote=False`` ranks without the archive demotion. Every returned hit
+    carries ``kind``."""
     try:
         lexical_lane = _apply_candidate_strategy(
             candidate_strategy,
@@ -1709,6 +1742,7 @@ def _finalize_candidate_hits(
             source_file=source_file,
             since_dt=since_dt,
             before_dt=before_dt,
+            kind=kind,
         )
     except UnsupportedCapabilityError:
         if not strategy_was_explicit:
@@ -1733,17 +1767,24 @@ def _finalize_candidate_hits(
                 "unsupported",
             )
 
+    if kind is not None:
+        hits = [h for h in hits if kind_of(h.get("_ingest_mode")) == kind]
     ranked = _hybrid_rank(
-        hits, query, metric=_metric_for_collection(drawers_col), stop_words=stop_words
+        hits,
+        query,
+        metric=_metric_for_collection(drawers_col),
+        stop_words=stop_words,
+        demote=demote,
     )
     # Optional second-stage rerank on the deduped pool (opt-in, local,
     # fail-soft — see mempalace/rerank.py). Blended with the fused score,
     # never a replacement for it; see _blend_rerank. Then the final cut.
     deduped = _dedupe_by_drawer_id(ranked)
     if rerank_enabled():
-        deduped = _blend_rerank(query, deduped)
+        deduped = _blend_rerank(query, deduped, demote=demote)
     hits = deduped[:n_results]
     for h in hits:
+        h["kind"] = kind or kind_of(h.get("_ingest_mode"))
         h.pop("_sort_key", None)
         h.pop("_source_file_full", None)
         h.pop("_chunk_index", None)
@@ -1795,6 +1836,7 @@ def _search_result_envelope(
     pool_size: int,
     date_window_active: bool,
     lexical_lane=None,
+    pool_truncated=None,
 ) -> dict:
     """Assemble the ``search_memories`` response dict.
 
@@ -1821,7 +1863,11 @@ def _search_result_envelope(
         "total_before_filter": candidates_fetched,
         "results": hits,
     }
-    if date_window_active and candidates_fetched >= pool_size:
+    # ``pool_truncated`` (two-list search) is decided per list by the caller,
+    # since each list has its own pool; otherwise compare the one pool.
+    if pool_truncated is None:
+        pool_truncated = date_window_active and candidates_fetched >= pool_size
+    if pool_truncated:
         result["date_filter_pool_truncated"] = True
     if lexical_lane is not None:
         result["lexical_lane"] = lexical_lane
@@ -2020,6 +2066,48 @@ ARCHIVE_WINGS_ENV = "MEMPALACE_ARCHIVE_WINGS"
 ARCHIVE_WINGS_DEFAULT = "sessions"
 
 
+# Section headings the human CLI prints above each list.
+_LIST_HEADINGS = {CURATED: "Saved notes", TRANSCRIPT: "From transcripts"}
+
+SEARCH_LAYOUT_ENV = "MEMPALACE_SEARCH_LAYOUT"
+SEARCH_LAYOUT_TWO = "two-list"
+SEARCH_LAYOUT_ONE = "one"
+_warned_layouts: set = set()
+
+
+def search_layout() -> str:
+    """How ``search_memories`` answers: two lists (default) or one.
+
+    ``"two-list"``: a curated list, then a transcript list, each fetched and
+    ranked alone, each up to ``n_results`` long (fork delta: two-list search;
+    mp-searchrev 2026-11-26 measured real-query curated R@10 0.86 -> 0.89 and
+    transcript R@10 0.46 -> 0.72 against the one blended list).
+
+    ``"one"``: the single blended list with the archive demotion, as before
+    2026-11-27. Set ``MEMPALACE_SEARCH_LAYOUT=one`` to roll back without a
+    deploy. An empty ``MEMPALACE_ARCHIVE_WINGS`` turns the whole mechanism off
+    and also means one list (flat, no demotion, no floors).
+    """
+    raw = os.environ.get(SEARCH_LAYOUT_ENV, "").strip().lower()
+    if raw in ("one", "1", "single", "blended"):
+        return SEARCH_LAYOUT_ONE
+    if raw and raw not in ("two", "2", "two-list") and raw not in _warned_layouts:
+        _warned_layouts.add(raw)  # once per value, not once per search
+        logger.warning("Invalid %s=%r; using %s", SEARCH_LAYOUT_ENV, raw, SEARCH_LAYOUT_TWO)
+    if not archive_wings():
+        return SEARCH_LAYOUT_ONE
+    return SEARCH_LAYOUT_TWO
+
+
+def _and_where(where, extra):
+    """``where`` AND ``extra``; either may be empty."""
+    if not extra:
+        return where or None
+    if not where:
+        return extra
+    return {"$and": [where, extra]}
+
+
 def archive_wings() -> set:
     """Wings holding auto-mined transcript backup rather than curated memory.
 
@@ -2038,6 +2126,14 @@ def archive_wings() -> set:
     single flat corpus. While the set is non-empty, transcripts are archive
     in every wing as well (:func:`_is_archive_hit`); the wing list only adds
     to that, it cannot exempt them.
+
+    Under two-list search (the default layout, :func:`search_layout`) the
+    wing list does nothing but switch the mechanism on (non-empty) or off
+    (empty): kind is provenance alone (``mempalace/drawer_kind.py``), so a
+    drawer in an archive wing without a transcript ``ingest_mode`` is in the
+    curated list. On the Mini every ``sessions`` drawer is ``convos`` or
+    ``registry`` (2026-11-27). The wing list still applies to the demotion of
+    ``MEMPALACE_SEARCH_LAYOUT=one``.
     """
     raw = os.environ.get(ARCHIVE_WINGS_ENV)
     if raw is None:
@@ -2111,7 +2207,7 @@ def archive_rank_penalty() -> float:
 
 
 def _query_drawers_with_filter_fallback(
-    drawers_col, dkwargs, query, n_results, wing, room, source_file=None
+    drawers_col, dkwargs, query, n_results, wing, room, source_file=None, kind=None
 ):
     """Run the filtered drawer query, falling back to an unfiltered query plus a
     Python-side post-filter when ChromaDB raises on the filtered query.
@@ -2154,10 +2250,19 @@ def _query_drawers_with_filter_fallback(
                 continue
             if source_file and meta.get("source_file") != source_file:
                 continue
+            # Two-list search: the kind clause is part of every list's where,
+            # so the fallback must apply it too.
+            if kind is not None and kind_of(meta.get("ingest_mode")) != kind:
+                continue
             fids.append(stored_drawer_id)
             fdocs.append(doc)
             fmetas.append(meta)
             fdists.append(dist)
+            # A kind list asks for its floor (``n_results`` = vector_fetch_n
+            # here); keep no more, or a full fallback pool would read as a
+            # truncated date window (``pool_truncated``).
+            if kind is not None and len(fids) >= n_results:
+                break
         return {
             "ids": [fids],
             "documents": [fdocs],
@@ -2294,6 +2399,10 @@ def search_memories(
         stop_words=stop_words,
     )
     if short_circuit is not None:
+        # The BM25-only fallback (Chroma with a diverged HNSW index) answers
+        # one unsplit list, without kinds; say so.
+        if isinstance(short_circuit, dict) and short_circuit.get("results"):
+            short_circuit.setdefault("layout", SEARCH_LAYOUT_ONE)
         return short_circuit
 
     drawers_col, open_error = _open_search_collection(palace_path, collection_name)
@@ -2303,6 +2412,141 @@ def search_memories(
     metric = _metric_for_collection(drawers_col)
     where = build_where_filter(wing, room, source_file)
 
+    # Gather closet hits (best-per-source) to build a boost lookup.
+    closet_boost_by_source: dict = {}  # source_file -> (rank, closet_dist, preview)
+    try:
+        closets_col = get_closets_collection(palace_path, create=False, read_only=True)
+        ckwargs = {
+            "query_texts": [query],
+            "n_results": n_results * 2,
+            "include": ["documents", "metadatas", "distances"],
+        }
+        if where:
+            ckwargs["where"] = where
+        closet_results = closets_col.query(**ckwargs)
+        for rank, (cdoc, cmeta, cdist) in enumerate(
+            zip(
+                _first_or_empty(closet_results, "documents"),
+                _first_or_empty(closet_results, "metadatas"),
+                _first_or_empty(closet_results, "distances"),
+            )
+        ):
+            cmeta = cmeta or {}
+            source = cmeta.get("source_file", "")
+            if source and source not in closet_boost_by_source:
+                closet_boost_by_source[source] = (rank, cdist, cdoc[:200])
+    except Exception:
+        # No closets yet — hybrid degrades to pure drawer search.
+        logger.debug("Closet collection unavailable; using drawer-only search", exc_info=True)
+
+    def _rank(kind):
+        return _rank_one_list(
+            kind=kind,
+            demote=layout != SEARCH_LAYOUT_TWO,
+            query=query,
+            drawers_col=drawers_col,
+            metric=metric,
+            where=where,
+            closet_boost_by_source=closet_boost_by_source,
+            wing=wing,
+            room=room,
+            source_file=source_file,
+            n_results=n_results,
+            max_distance=max_distance,
+            since_dt=since_dt,
+            before_dt=before_dt,
+            date_window_active=date_window_active,
+            candidate_strategy=candidate_strategy,
+            strategy_was_explicit=strategy_was_explicit,
+            stop_words=stop_words,
+        )
+
+    layout = search_layout()
+    ranked_lists = []
+    for kind in KINDS if layout == SEARCH_LAYOUT_TWO else (None,):
+        ranked = _rank(kind)
+        if ranked.error:
+            return ranked.error
+        ranked_lists.append(ranked)
+
+    hits = []
+    for ranked in ranked_lists:
+        hits.extend(ranked.hits)
+    lanes = [r.lexical_lane for r in ranked_lists if r.lexical_lane is not None]
+    result = _search_result_envelope(
+        query=query,
+        wing=wing,
+        room=room,
+        source_file=source_file,
+        since=since,
+        before=before,
+        hits=hits,
+        candidates_fetched=sum(r.fetched for r in ranked_lists),
+        pool_size=0,
+        date_window_active=date_window_active,
+        lexical_lane=("failed" if "failed" in lanes else lanes[0]) if lanes else None,
+        pool_truncated=any(r.pool_truncated for r in ranked_lists),
+    )
+    result["layout"] = layout
+    if layout == SEARCH_LAYOUT_TWO:
+        result["lists"] = {r.kind: len(r.hits) for r in ranked_lists}
+    return result
+
+
+class _RankedList:
+    """One ranked result list: one kind's, or the single blended one."""
+
+    __slots__ = ("kind", "hits", "error", "lexical_lane", "fetched", "pool_truncated")
+
+    def __init__(
+        self,
+        kind=None,
+        hits=None,
+        error=None,
+        lexical_lane=None,
+        fetched=0,
+        pool_truncated=False,
+    ):
+        self.kind = kind
+        self.hits = hits or []
+        self.error = error
+        self.lexical_lane = lexical_lane
+        self.fetched = fetched
+        self.pool_truncated = pool_truncated
+
+
+def _rank_one_list(
+    *,
+    kind,
+    demote: bool,
+    query: str,
+    drawers_col,
+    metric: str,
+    where,
+    closet_boost_by_source: dict,
+    wing,
+    room,
+    source_file,
+    n_results: int,
+    max_distance: float,
+    since_dt,
+    before_dt,
+    date_window_active: bool,
+    candidate_strategy: str,
+    strategy_was_explicit: bool,
+    stop_words: frozenset,
+) -> "_RankedList":
+    """Fetch, score and rank one result list.
+
+    ``kind`` (``"curated"`` / ``"transcript"``) restricts every candidate
+    source, vector and lexical, to that kind, and the list is ranked alone
+    with no archive demotion (``demote=False``): every hit in it is the same
+    kind. ``kind=None`` is the single blended list of
+    ``MEMPALACE_SEARCH_LAYOUT=one``, demotion on. The pool floors apply per
+    list, so a curated drawer competes only with curated drawers for its
+    slots (fork delta: two-list search).
+    """
+    list_where = _and_where(where, kind_where(kind) if kind else None)
     # Hybrid retrieval: always query drawers directly (the floor), then use
     # closet hits to boost rankings. Closets are a ranking SIGNAL, never a
     # GATE — direct drawer search is always the baseline.
@@ -2335,40 +2579,23 @@ def search_memories(
             "n_results": vector_fetch_n,
             "include": ["documents", "metadatas", "distances"],
         }
-        if where:
-            dkwargs["where"] = where
+        if list_where:
+            dkwargs["where"] = list_where
         drawer_results = _query_drawers_with_filter_fallback(
-            drawers_col, dkwargs, query, n_results, wing, room, source_file
+            # vector_fetch_n, not n_results: the fallback over-fetches 15x
+            # what it is given (max 500), and a kind-filtered list needs its
+            # floor's worth of candidates to survive the post-filter.
+            drawers_col,
+            dkwargs,
+            query,
+            vector_fetch_n if kind else n_results,
+            wing,
+            room,
+            source_file,
+            kind=kind,
         )
     except Exception as e:
-        return _search_error_result(f"Search error: {e}")
-
-    # Gather closet hits (best-per-source) to build a boost lookup.
-    closet_boost_by_source: dict = {}  # source_file -> (rank, closet_dist, preview)
-    try:
-        closets_col = get_closets_collection(palace_path, create=False, read_only=True)
-        ckwargs = {
-            "query_texts": [query],
-            "n_results": n_results * 2,
-            "include": ["documents", "metadatas", "distances"],
-        }
-        if where:
-            ckwargs["where"] = where
-        closet_results = closets_col.query(**ckwargs)
-        for rank, (cdoc, cmeta, cdist) in enumerate(
-            zip(
-                _first_or_empty(closet_results, "documents"),
-                _first_or_empty(closet_results, "metadatas"),
-                _first_or_empty(closet_results, "distances"),
-            )
-        ):
-            cmeta = cmeta or {}
-            source = cmeta.get("source_file", "")
-            if source and source not in closet_boost_by_source:
-                closet_boost_by_source[source] = (rank, cdist, cdoc[:200])
-    except Exception:
-        # No closets yet — hybrid degrades to pure drawer search.
-        logger.debug("Closet collection unavailable; using drawer-only search", exc_info=True)
+        return _RankedList(error=_search_error_result(f"Search error: {e}"))
 
     # Rank-based boost. The ordinal signal ("which closet matched best") is
     # more reliable than absolute distance on narrative content, where
@@ -2526,14 +2753,6 @@ def search_memories(
         h["drawer_index"] = best_idx
         h["total_drawers"] = len(ordered_docs)
 
-    # Candidate strategy hook: optionally widen the rerank pool's *source*
-    # before ranking. Default ("vector") is a no-op; "union" merges top-K
-    # backend lexical candidates. See `_apply_candidate_strategy`.
-    # ``max_distance`` is forwarded so union mode can refuse to inject
-    # BM25-only (distance=None) candidates that would silently bypass the
-    # caller's strict distance threshold.
-    # The helper also runs the final BM25 hybrid re-rank and strips internal
-    # dedup fields before returning.
     hits, strategy_error, lexical_lane = _finalize_candidate_hits(
         candidate_strategy=candidate_strategy,
         hits=hits,
@@ -2548,22 +2767,18 @@ def search_memories(
         stop_words=stop_words,
         since_dt=since_dt,
         before_dt=before_dt,
+        kind=kind,
+        demote=demote,
     )
     if strategy_error:
-        return strategy_error
-
-    return _search_result_envelope(
-        query=query,
-        wing=wing,
-        room=room,
-        source_file=source_file,
-        since=since,
-        before=before,
+        return _RankedList(kind=kind, error=strategy_error)
+    fetched = len(_first_or_empty(drawer_results, "documents"))
+    return _RankedList(
+        kind=kind,
         hits=hits,
-        candidates_fetched=len(_first_or_empty(drawer_results, "documents")),
-        pool_size=vector_fetch_n,
-        date_window_active=date_window_active,
         lexical_lane=lexical_lane,
+        fetched=fetched,
+        pool_truncated=date_window_active and fetched >= vector_fetch_n,
     )
 
 

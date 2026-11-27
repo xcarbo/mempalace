@@ -613,7 +613,8 @@ class TestSearchCLI:
             search("anything", fake_palace_path)
         captured = capsys.readouterr()
         # Vector path ran.
-        mock_col.query.assert_called_once()
+        # One vector fetch per result list (two-list search).
+        assert mock_col.query.call_count == 2
         # BM25 fallback was NOT invoked.
         mock_bm25.assert_not_called()
         assert "a matching doc" in captured.out
@@ -709,7 +710,8 @@ class TestSearchCLI:
             search("anything", fake_palace_path)
 
         mock_probe.assert_not_called()
-        mock_col.query.assert_called_once()
+        # One vector fetch per result list (two-list search).
+        assert mock_col.query.call_count == 2
         assert "backend-native result" in capsys.readouterr().out
 
     @pytest.mark.parametrize(

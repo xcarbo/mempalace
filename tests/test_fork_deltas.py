@@ -1097,7 +1097,9 @@ def test_transcripts_are_demoted_by_provenance_and_scoped_search_is_floored(monk
     assert searcher._is_archive_hit({"wing": "proj", "_ingest_mode": "convos"}, {"sessions"}), (
         "FORK DELTA REVERTED: a convos drawer outside the archive wing is not demoted"
     )
-    for builder in (searcher._merge_bm25_union_candidates, searcher.search_memories):
+    # The vector-lane candidates are built in _rank_one_list since two-list
+    # search (2026-11-27) moved them out of search_memories; same check.
+    for builder in (searcher._merge_bm25_union_candidates, searcher._rank_one_list):
         assert '"_ingest_mode": meta.get("ingest_mode")' in inspect.getsource(builder), (
             f"FORK DELTA REVERTED: {builder.__name__} no longer carries _ingest_mode, "
             "so no candidate it builds can be demoted as a transcript"
@@ -1110,3 +1112,82 @@ def test_transcripts_are_demoted_by_provenance_and_scoped_search_is_floored(monk
             f"FORK DELTA REVERTED: {fn.__name__} takes a wing again; the scoped "
             "pool must be floored (rank stable under k, Chris 2026-08-28)"
         )
+
+
+def test_search_answers_two_lists_curated_first(tmp_path, monkeypatch):
+    """Delta 26 — two-list search: saved notes, then transcripts, each ranked alone.
+
+    Upstream has one blended list. Ours answers a curated list and a transcript
+    list, each fetched (per-kind pool floors) and ranked alone, each up to
+    n_results long, in one flat ``results`` with ``kind`` per hit. A merge
+    that takes upstream's ``search_memories`` stays green on most of the suite
+    and puts real-query curated R@10 back to 0.86 and transcripts to 0.46
+    (mp-twolist, 2026-11-27). The kind filter must read sqlite_exact's indexed
+    ``drawer_kind`` column, or each search parses ~400k rows of JSON (~470 ms).
+    """
+    from mempalace import drawer_kind, palace
+    from mempalace.backends import sqlite_exact
+
+    monkeypatch.delenv("MEMPALACE_SEARCH_LAYOUT", raising=False)
+    monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
+    assert searcher.search_layout() == searcher.SEARCH_LAYOUT_TWO, (
+        "FORK DELTA REVERTED: search answers one blended list by default"
+    )
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    path = str(tmp_path / "palace")
+    col = palace.get_collection(path, create=True)
+    rows = [
+        (f"T{i}", "rollback policy rollback policy chat", "convos", f"/t/{i}.jsonl")
+        for i in range(12)
+    ] + [("CUR", "Decision: rollback is two-stage.", None, "/d.md")]
+    col.upsert(
+        ids=[r[0] for r in rows],
+        documents=[r[1] for r in rows],
+        metadatas=[
+            {"wing": "ops", "source_file": r[3], **({"ingest_mode": r[2]} if r[2] else {})}
+            for r in rows
+        ],
+    )
+    result = searcher.search_memories("rollback policy", palace_path=path, n_results=2)
+    assert [(h["drawer_id"], h["kind"]) for h in result["results"]][:1] == [("CUR", "curated")], (
+        "FORK DELTA REVERTED: the curated list does not come first"
+    )
+    assert result["lists"] == {"curated": 1, "transcript": 2}, (
+        "FORK DELTA REVERTED: n_results no longer applies to each list on its own"
+    )
+    handle = col
+    while not hasattr(handle, "_handle"):
+        handle = getattr(handle, "inner", None) or handle._inner
+    handle = handle._handle
+    sql, _ = sqlite_exact._compile_where(
+        {"$and": [{"wing": "ops"}, drawer_kind.kind_where("curated")]},
+        columns=handle.where_columns,
+    )
+    assert "drawer_kind = ?" in sql, (
+        "FORK DELTA REVERTED: the kind filter parses JSON instead of reading drawer_kind"
+    )
+    (idx,) = handle.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'idx_documents_drawer_kind'"
+    ).fetchone()
+    assert "drawer_kind, wing, dim" in idx, (
+        "FORK DELTA REVERTED: the kind index lost wing; a wing-scoped transcript "
+        "list reads every transcript row (~440 ms)"
+    )
+    real = col
+    while not isinstance(real, sqlite_exact.SQLiteExactCollection):
+        real = getattr(real, "_inner", None) or real.inner
+    with real._cursor() as cur:
+        fast = real._lexical_search_fts_by_kind(
+            cur,
+            fts_query="rollback OR policy",
+            query="rollback policy",
+            n_results=5,
+            window=500,
+            where={"$and": [{"wing": "ops"}, drawer_kind.kind_where("transcript")]},
+            collection_id=real._collection_id(cur),
+        )
+    assert fast, (
+        "FORK DELTA REVERTED: the kind-filtered lexical lane no longer takes the "
+        "one-pass path; each list joins the whole FTS match set (unscoped search "
+        "p50 ~425 ms instead of ~200 ms on the Mini palace)"
+    )

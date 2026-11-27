@@ -298,7 +298,11 @@ def _normalize_content(content: Any) -> str:
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "mempalace_search",
-        "description": "Semantic search across the palace. Returns verbatim drawers ranked by relevance.",
+        "description": (
+            "Semantic search across the palace. Returns verbatim drawers as two lists: "
+            "saved notes first (kind='curated'), then transcript excerpts "
+            "(kind='transcript'), each ranked by relevance on its own."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -310,7 +314,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 },
                 "n_results": {
                     "type": "integer",
-                    "description": "Number of results (1-50, default 5).",
+                    "description": "Results per list (1-50, default 5).",
                 },
             },
             "required": ["query"],
@@ -828,6 +832,10 @@ class MempalaceProvider(MemoryProvider):  # type: ignore[misc]
                 n_results=n,
             )
             hits = result.get("results", []) if isinstance(result, dict) else []
+            # Two-list search returns up to n saved notes plus up to n
+            # transcript hits, saved notes first. Prefetch is injected into
+            # every turn, so it keeps its n-block budget: the first n.
+            hits = hits[:n]
             if not hits:
                 return ""
             lines = ["## MemPalace — relevant context"]

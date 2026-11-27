@@ -937,3 +937,18 @@ def test_on_memory_write_skips_unknown_target_and_non_add(initialized_provider):
     initialized_provider.on_memory_write("replace", "memory", "x")
     initialized_provider.on_memory_write("remove", "user", "x")
     assert initialized_provider._worker_queue.qsize() == pre
+
+
+def test_prefetch_keeps_its_budget_under_two_list_search(provider, integration_module, monkeypatch):
+    """Two-list search returns up to n notes plus n transcript hits; prefetch is
+    injected into every turn, so it keeps the first n (saved notes first)."""
+    hits = [
+        {"wing": "w", "room": "r", "text": f"note {i}", "kind": "curated"} for i in range(3)
+    ] + [{"wing": "w", "room": "r", "text": f"chat {i}", "kind": "transcript"} for i in range(3)]
+    monkeypatch.setattr(integration_module, "search_memories", lambda *a, **k: {"results": hits})
+    provider._initialized = True
+    provider._cron_skipped = False
+    provider._palace_path = "/unused"
+    provider._config = {"n_prefetch": 3}
+    out = provider.prefetch("anything")
+    assert "note 2" in out and "chat 0" not in out

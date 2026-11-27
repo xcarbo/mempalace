@@ -22,6 +22,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from ..drawer_kind import KIND_COLUMN, KIND_COLUMN_SQL, TRANSCRIPT, kind_from_where_op
+from ..drawer_kind import kind_where as _kind_where
 from ._magic import has_sqlite_magic
 from .base import (
     BackendClosedError,
@@ -296,8 +298,80 @@ def _compile_where(
     names the untyped columns whose index exists, the only ones it seeks.
     """
     params: list = []
+    if KIND_COLUMN in columns and not _where_keys(where) <= _KIND_COMPANION_KEYS:
+        columns = columns - {KIND_COLUMN}
     sql = _compile_where_node(where or {}, prefix, params, columns, collection_id, indexed)
     return sql, params
+
+
+# Keys a where may hold beside the kind filter and still read ``drawer_kind``.
+# Its index is (collection_id, drawer_kind, wing, dim): with no stats SQLite
+# takes it for any filter that has the kind clause, so with a room or
+# source_file key it walked every row of that kind to test the other key
+# (~490 ms for transcripts) where the key's own index answers in a few ms.
+# Those filters keep the JSON kind test on the rows their index finds.
+# ``access`` is the level filter (levels.py), present on every read of a
+# palace with levels.
+_KIND_COMPANION_KEYS = frozenset({"ingest_mode", "wing", "access"})
+
+
+def _flat_and(where) -> Optional[list]:
+    """The single-key clauses of a where made only of ``$and``s, else None."""
+    if not isinstance(where, dict):
+        return None
+    out: list = []
+    for key, value in where.items():
+        if key == "$and":
+            if not isinstance(value, list):
+                return None
+            for clause in value:
+                sub = _flat_and(clause)
+                if sub is None:
+                    return None
+                out.extend(sub)
+        elif key.startswith("$"):
+            return None
+        else:
+            out.append((key, value))
+    return out
+
+
+def _kind_scope(where) -> Optional[tuple]:
+    """``(kind, wing)`` when ``where`` is exactly one kind clause plus at most
+    one text ``wing`` equality, ANDed; else None. kind: 0 curated, 1 transcript."""
+    clauses = _flat_and(where)
+    if not clauses:
+        return None
+    kind, wing = None, None
+    for key, value in clauses:
+        if key == "ingest_mode" and isinstance(value, dict) and len(value) == 1 and kind is None:
+            ((op, operand),) = value.items()
+            found = kind_from_where_op(key, op, operand)
+            if found is None:
+                return None
+            kind = 1 if found == TRANSCRIPT else 0
+        elif key == "wing" and wing is None:
+            if isinstance(value, dict):
+                if len(value) != 1 or "$eq" not in value:
+                    return None
+                value = value["$eq"]
+            if not isinstance(value, str):
+                return None
+            wing = value
+        else:
+            return None
+    if kind is None:
+        return None
+    return (TRANSCRIPT if kind == 1 else "curated"), wing
+
+
+def _sorted_member(sorted_ids: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """Boolean mask: which of ``ids`` are in the sorted array ``sorted_ids``."""
+    if not len(sorted_ids):
+        return np.zeros(len(ids), dtype=bool)
+    pos = np.searchsorted(sorted_ids, ids)
+    pos[pos >= len(sorted_ids)] = 0
+    return sorted_ids[pos] == ids
 
 
 # Below SQLite's compound-SELECT limit (500), with room to spare.
@@ -451,9 +525,22 @@ def _compile_where_op(
 ) -> str:
     if not _SAFE_JSON_KEY_RE.match(key):
         raise _WhereNotTranslatable(f"key {key!r} cannot be quoted in a JSON path")
+    # The searcher's kind filter (drawer_kind.kind_where): ``ingest_mode``
+    # $in / $nin the transcript modes. ``drawer_kind`` is that exact test,
+    # computed by SQL and indexed, and it is never NULL: a missing
+    # ingest_mode is 0, as a missing key is "not in" for $nin. So the column
+    # selects the same rows the JSON test does, read from the index instead
+    # of parsing 400k rows (fork delta: two-list search). Only on a handle
+    # whose palace has the column and its index (``where_columns``).
+    if KIND_COLUMN in columns:
+        kind = kind_from_where_op(key, op, operand)
+        if kind is not None:
+            params.append(1 if kind == TRANSCRIPT else 0)
+            return f"{prefix}{KIND_COLUMN} = ?"
     # An untyped generated column IS json_extract(metadata_json, '$."key"'),
     # stored in its index, so reading it is the same value without the parse.
-    untyped_column = key in columns
+    # (``drawer_kind`` is not one: it is not the JSON value of any key.)
+    untyped_column = key in columns and key != KIND_COLUMN
     # A TEXT generated column coerces what it stores and what it is compared
     # with: a stored JSON 1 reads back as '1', and ``col IS 1`` compares as
     # '1'. Python's ``_matches_where`` tells 1 from "1", so the column only
@@ -695,10 +782,22 @@ class _SQLiteExactHandle:
         # upgraded has neither, and the where compiler then parses the JSON.
         self.untyped_columns: frozenset = frozenset()
         self.indexed_untyped: frozenset = frozenset()
+        # True once the file has the ``drawer_kind`` column AND its index. Only
+        # then does the where compiler rewrite the kind filter onto it; before,
+        # the same filter parses the JSON (same rows, slower). Fork delta:
+        # two-list search.
+        self.kind_indexed = False
+        self.where_columns: frozenset = frozenset()
         self.schema_checked_at = 0.0
         # Sorted candidate rowids of paged filtered sweeps, kept while the
         # database is unchanged; guarded by ``lock`` (see ``_rows``).
         self.page_candidates: collections.OrderedDict = collections.OrderedDict()
+        # Two-list search's lexical lane (``_lexical_search_fts_by_kind``): the
+        # ranked FTS match list of recent queries and the rowid sets of recent
+        # kind/wing scopes, kept while the database is unchanged; guarded by
+        # ``lock``.
+        self.fts_ranked: collections.OrderedDict = collections.OrderedDict()
+        self.scope_rowids: collections.OrderedDict = collections.OrderedDict()
 
     def maybe_refresh_schema(self) -> None:
         """Re-read the schema now and then until every untyped column is indexed.
@@ -707,7 +806,7 @@ class _SQLiteExactHandle:
         ALTER, then a CREATE INDEX that takes seconds on a big palace) would
         otherwise keep the slow JSON path for the life of the process.
         """
-        if len(self.indexed_untyped) == len(_GENERATED_UNTYPED_COLUMNS):
+        if len(self.indexed_untyped) == len(_GENERATED_UNTYPED_COLUMNS) and self.kind_indexed:
             return
         if time.monotonic() - self.schema_checked_at < _SCHEMA_RECHECK_SECONDS:
             return
@@ -725,6 +824,12 @@ class _SQLiteExactHandle:
         self.untyped_columns = frozenset(c for c in _GENERATED_UNTYPED_COLUMNS if c in cols)
         self.indexed_untyped = frozenset(
             c for c in self.untyped_columns if f"idx_documents_{c}" in names
+        )
+        self.kind_indexed = KIND_COLUMN in cols and f"idx_documents_{KIND_COLUMN}" in names
+        # What the where compiler may read as a column: the untyped columns,
+        # plus ``drawer_kind`` once indexed (``_compile_where_op``).
+        self.where_columns = self.untyped_columns | (
+            frozenset({KIND_COLUMN}) if self.kind_indexed else frozenset()
         )
 
 
@@ -1078,7 +1183,7 @@ class SQLiteExactCollection(BaseCollection):
             if where is not None:
                 sql_part, w_params = _compile_where(
                     where,
-                    columns=self._handle.untyped_columns,
+                    columns=self._handle.where_columns,
                     collection_id=collection_id,
                     indexed=self._handle.indexed_untyped,
                 )
@@ -1433,10 +1538,25 @@ class SQLiteExactCollection(BaseCollection):
         """
         if where is None and where_document is None:
             return None
+        # Two-list search's unscoped transcript list: every row of the cache
+        # minus the curated ones. Same rows (drawer_kind is 0 or 1, never
+        # NULL), but the curated rowids are ~46k off the kind index (~8 ms)
+        # where the transcript rowids are ~366k (~125 ms), and the filter memo
+        # is dropped on every commit, which the live palace makes every few
+        # seconds.
+        if where_document is None and self._handle.kind_indexed:
+            scope = _kind_scope(where)
+            if scope == (TRANSCRIPT, None):
+                curated = self._candidate_indices(
+                    cur, collection_id, dim, cache, _kind_where("curated"), None
+                )
+                keep = np.ones(len(cache.rowids), dtype=bool)
+                keep[curated] = False
+                return np.flatnonzero(keep)
         clauses: list[str] = []
         params: list = []
         if where is not None:
-            sql, w_params = _compile_where(where, columns=self._handle.untyped_columns)
+            sql, w_params = _compile_where(where, columns=self._handle.where_columns)
             clauses.append(sql)
             params.extend(w_params)
         if where_document is not None:
@@ -1479,7 +1599,7 @@ class SQLiteExactCollection(BaseCollection):
             filter_clauses: list[str] = []
             filter_params: list = []
             if where is not None:
-                sql_part, w_params = _compile_where(where, columns=self._handle.untyped_columns)
+                sql_part, w_params = _compile_where(where, columns=self._handle.where_columns)
                 filter_clauses.append(sql_part)
                 filter_params.extend(w_params)
             if where_document is not None:
@@ -1818,7 +1938,7 @@ class SQLiteExactCollection(BaseCollection):
             try:
                 where_sql, where_params = _compile_where(
                     where,
-                    columns=self._handle.untyped_columns,
+                    columns=self._handle.where_columns,
                     collection_id=collection_id,
                     indexed=self._handle.indexed_untyped,
                 )
@@ -1864,6 +1984,17 @@ class SQLiteExactCollection(BaseCollection):
         collection_id = self._collection_id(cur)
         window = max(_FTS_CANDIDATE_WINDOW, n_results)
         if where:
+            hits = self._lexical_search_fts_by_kind(
+                cur,
+                fts_query=fts_query,
+                query=query,
+                n_results=n_results,
+                window=window,
+                where=where,
+                collection_id=collection_id,
+            )
+            if hits is not None:
+                return hits
             hits = self._lexical_search_fts_filtered(
                 cur,
                 fts_query=fts_query,
@@ -1955,6 +2086,145 @@ class SQLiteExactCollection(BaseCollection):
         hits.sort(key=lambda hit: hit.score, reverse=True)
         return hits[:n_results]
 
+    # How many ranked FTS lists / scope rowid sets a handle keeps.
+    _FTS_RANKED_SLOTS = 4
+    _SCOPE_ROWID_SLOTS = 8
+
+    def _lexical_search_fts_by_kind(
+        self,
+        cur,
+        *,
+        fts_query: str,
+        query: str,
+        n_results: int,
+        window: int,
+        where: dict,
+        collection_id: int,
+    ):
+        """The kind-filtered lexical lane of two-list search, one FTS pass for both lists.
+
+        Two-list search asks for the same query twice, once per kind
+        (``drawer_kind.kind_where``), optionally within one wing. Through
+        :meth:`_lexical_search_fts_filtered` each call joins the whole FTS match
+        set to ``documents`` and computes the virtual ``drawer_kind`` from every
+        matched row's JSON: ~45-120 ms per call on the Mini palace against
+        ~18-47 ms unfiltered, so a search paid about five unfiltered lexical
+        passes. Here the ranked match list (rowid order of bm25 rank) is read
+        once and kept while the database is unchanged, and each kind keeps the
+        matches whose rowid is in its scope, a set read off the kind index
+        (index-only, ~0.4-8 ms, kept the same way). Both lists together cost
+        ~1.3 unfiltered passes.
+
+        Same rows as the join: the first ``window`` matches in rank order that
+        satisfy the filter, then the same rescore. Returns ``None`` (use the
+        join) unless the filter is exactly a kind clause, optionally with one
+        ``wing`` equality, on a handle whose palace has the indexed column, and
+        the FTS rowids are aligned with ``documents``.
+        """
+        if not self._handle.kind_indexed:
+            return None
+        scope = _kind_scope(where)
+        if scope is None:
+            return None
+        kind, wing = scope
+        aligned = cur.execute("SELECT value FROM meta WHERE key = 'fts_rowid_aligned'").fetchone()
+        if not aligned or aligned[0] != "1":
+            return None
+        stamp = (self._data_version(cur), self._handle.conn.total_changes)
+        try:
+            rowids = self._ranked_fts(cur, collection_id, fts_query, stamp)
+        except sqlite3.Error:
+            logger.warning("sqlite_exact ranked FTS read failed; using the join", exc_info=True)
+            return None
+        if not len(rowids):
+            return []
+        curated = self._scope_rowid_set(cur, collection_id, stamp, kind=0, wing=wing)
+        mask = _sorted_member(curated, rowids)
+        if kind == TRANSCRIPT:
+            mask = ~mask
+            if wing is not None:
+                mask &= _sorted_member(
+                    self._scope_rowid_set(cur, collection_id, stamp, kind=None, wing=wing), rowids
+                )
+        # The first ``window`` matches in scope that still have a documents
+        # row, as the join's inner join keeps: a leftover FTS row is skipped,
+        # not counted.
+        order = rowids[np.flatnonzero(mask)]
+        candidates: list = []
+        start = 0
+        while len(candidates) < window and start < len(order):
+            chunk = order[start : start + window - len(candidates)]
+            start += len(chunk)
+            by_rowid = self._documents_by_rowid(cur, collection_id, chunk)
+            candidates.extend(by_rowid[r] for r in chunk.tolist() if r in by_rowid)
+        return self._rescore_lexical_candidates(query, candidates, n_results)
+
+    @staticmethod
+    def _documents_by_rowid(cur, collection_id: int, rowids) -> dict:
+        """rowid -> (id, document, metadata) for the rows that exist."""
+        out: dict = {}
+        ids = [int(r) for r in rowids]
+        for start in range(0, len(ids), 900):
+            chunk = ids[start : start + 900]
+            placeholders = ",".join("?" for _ in chunk)
+            for rowid, doc_id, doc, meta_json in cur.execute(
+                f"SELECT rowid, id, document, metadata_json FROM documents "
+                f"WHERE collection_id = ? AND rowid IN ({placeholders})",
+                (collection_id, *chunk),
+            ).fetchall():
+                out[rowid] = (doc_id, doc or "", _json_loads(meta_json))
+        return out
+
+    def _ranked_fts(self, cur, collection_id: int, fts_query: str, stamp) -> np.ndarray:
+        """Rowids of every FTS match, best bm25 first; cached per stamp.
+
+        Rowids only (8 bytes a match): the documents are fetched by rowid for
+        the few the window keeps, so a broad query's 300k matches cost ~2 MB
+        per slot, not tens of MB of id strings.
+        """
+        key = (collection_id, fts_query)
+        cache = self._handle.fts_ranked
+        hit = cache.get(key)
+        if hit is not None and hit[0] == stamp:
+            cache.move_to_end(key)
+            return hit[1]
+        rows = cur.execute(
+            "SELECT rowid FROM docs_fts WHERE docs_fts MATCH ? AND collection_id = ? "
+            "ORDER BY bm25(docs_fts)",
+            (fts_query, collection_id),
+        ).fetchall()
+        rowids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+        cache[key] = (stamp, rowids)
+        cache.move_to_end(key)
+        while len(cache) > self._FTS_RANKED_SLOTS:
+            cache.popitem(last=False)
+        return rowids
+
+    def _scope_rowid_set(self, cur, collection_id: int, stamp, *, kind, wing):
+        """Sorted rowids of one kind (0/1, or None for any) within one wing (or all)."""
+        key = (collection_id, kind, wing)
+        cache = self._handle.scope_rowids
+        hit = cache.get(key)
+        if hit is not None and hit[0] == stamp:
+            cache.move_to_end(key)
+            return hit[1]
+        clauses, params = ["collection_id = ?"], [collection_id]
+        if kind is not None:
+            clauses.append(f"{KIND_COLUMN} = ?")
+            params.append(kind)
+        if wing is not None:
+            clauses.append("wing = ?")
+            params.append(wing)
+        rows = cur.execute(
+            "SELECT rowid FROM documents WHERE " + " AND ".join(clauses), params
+        ).fetchall()
+        arr = np.sort(np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows)))
+        cache[key] = (stamp, arr)
+        cache.move_to_end(key)
+        while len(cache) > self._SCOPE_ROWID_SLOTS:
+            cache.popitem(last=False)
+        return arr
+
     def _lexical_search_fts_filtered(
         self,
         cur,
@@ -1991,7 +2261,7 @@ class SQLiteExactCollection(BaseCollection):
         """
         try:
             where_sql, where_params = _compile_where(
-                where, prefix="d.", columns=self._handle.untyped_columns
+                where, prefix="d.", columns=self._handle.where_columns
             )
         except _WhereNotTranslatable:
             return None
@@ -2348,6 +2618,23 @@ class SQLiteExactBackend(BaseBackend):
                 f"CREATE INDEX IF NOT EXISTS idx_documents_{col} "
                 f"ON documents(collection_id, {col}, dim)"
             )
+        # Drawer kind (curated 0 / transcript 1, mempalace/drawer_kind.py), so
+        # two-list search fetches each kind's candidates by index. The ALTER
+        # is instant (VIRTUAL); the CREATE INDEX computes the CASE for every
+        # row once, under the writer lock, on the first writable open.
+        if KIND_COLUMN not in doc_columns:
+            conn.execute(
+                f"ALTER TABLE documents ADD COLUMN {KIND_COLUMN} "
+                f"GENERATED ALWAYS AS ({KIND_COLUMN_SQL}) VIRTUAL"
+            )
+        # ``wing`` inside the index: a wing-scoped kind filter is then one
+        # index-only seek (0.4-5 ms on the Mini palace) instead of reading
+        # every row of that kind to test its wing (~440 ms for transcripts),
+        # and the unscoped one still seeks (collection_id, drawer_kind).
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_documents_{KIND_COLUMN} "
+            f"ON documents(collection_id, {KIND_COLUMN}, wing, dim)"
+        )
         if version != "3":
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('index_version', '3') "

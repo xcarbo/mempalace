@@ -283,7 +283,8 @@ def _captured_finalize_pool(monkeypatch):
     original = searcher_mod._finalize_candidate_hits
 
     def _spy(**kwargs):
-        seen["pool"] = len(kwargs["hits"])
+        # Two-list search ranks once per list: keep the widest pool seen.
+        seen["pool"] = max(seen.get("pool", 0), len(kwargs["hits"]))
         return original(**kwargs)
 
     monkeypatch.setattr(searcher_mod, "_finalize_candidate_hits", _spy)
@@ -347,6 +348,8 @@ def _seed_archive_and_curated(palace_path):
 
 
 def test_archive_drawer_is_demoted_below_a_curated_one(tmp_path, monkeypatch):
+    # The demotion belongs to the one blended list (the rollback layout).
+    monkeypatch.setenv("MEMPALACE_SEARCH_LAYOUT", "one")
     monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
     monkeypatch.delenv("MEMPALACE_ARCHIVE_RANK_PENALTY", raising=False)
     palace = str(tmp_path / "palace")
@@ -366,6 +369,7 @@ def test_archive_still_wins_when_it_is_clearly_the_better_answer(tmp_path, monke
     A demotion that buried the archive outright would pass every golden query
     and still be wrong — the archive is the only record for half the sessions.
     """
+    monkeypatch.setenv("MEMPALACE_SEARCH_LAYOUT", "one")
     monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
     monkeypatch.delenv("MEMPALACE_ARCHIVE_RANK_PENALTY", raising=False)
     palace = str(tmp_path / "palace")
@@ -442,6 +446,8 @@ def _seed_transcript_and_curated_in_one_wing(palace_path):
 def test_transcript_in_a_project_wing_is_demoted(tmp_path, monkeypatch):
     """Archive is provenance, not wing: a convos drawer outside ``sessions``
     is demoted, unscoped and wing-scoped alike."""
+    # The demotion belongs to the one blended list (the rollback layout).
+    monkeypatch.setenv("MEMPALACE_SEARCH_LAYOUT", "one")
     monkeypatch.delenv("MEMPALACE_ARCHIVE_WINGS", raising=False)
     monkeypatch.delenv("MEMPALACE_ARCHIVE_RANK_PENALTY", raising=False)
     palace = str(tmp_path / "palace")
