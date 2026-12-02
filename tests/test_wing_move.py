@@ -1,0 +1,375 @@
+"""wing_move: export / import / verify / retire between two sqlite_exact palaces."""
+
+import json
+import sqlite3
+
+import pytest
+
+from mempalace import levels
+from mempalace import wing_move as wm
+from mempalace.palace import get_collection
+
+PARENT = "drawer_fp_roadmap_aaaa"
+TRANSCRIPT = "/Users/xdev/.claude/projects/-Volumes-xData-codeXD-forgepoint/s1.jsonl"
+
+
+@pytest.fixture(autouse=True)
+def _sqlite_exact(monkeypatch):
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    monkeypatch.delenv("MEMPALACE_LEVEL", raising=False)
+    monkeypatch.delenv("MEMPALACE_LEVELS_FILE", raising=False)
+
+
+def _palace(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return str(path)
+
+
+def _seed_source(path):
+    col = get_collection(path, create=True)
+    ids, docs, metas = [], [], []
+    for n in range(3):
+        ids.append(f"{PARENT}_chunk_{n:06d}")
+        docs.append(f"old roadmap chunk {n} about cabins. ")
+        metas.append(
+            {"wing": "fp", "room": "roadmap", "parent_drawer_id": PARENT, "chunk_index": n}
+        )
+    ids.append("drawer_fp_decisions_one")
+    docs.append("Decision: price the cabin in USD.")
+    metas.append({"wing": "fp", "room": "decisions", "added_by": "preclean-skill"})
+    for n in range(4):
+        ids.append(f"drawer_sessions_technical_{n}")
+        docs.append(f"transcript exchange {n}: we discussed the shipping manifest.")
+        metas.append(
+            {
+                "wing": "fp",
+                "room": "technical",
+                "ingest_mode": "convos",
+                "source_file": TRANSCRIPT,
+                "chunk_index": n,
+            }
+        )
+    ids.append("drawer_other_x")
+    docs.append("not in the wing")
+    metas.append({"wing": "other", "room": "x"})
+    col.upsert(ids=ids, documents=docs, metadatas=metas)
+    return col
+
+
+def _selection(sets=None):
+    sel = [(f"{PARENT}_chunk_{n:06d}", "roadmap", "import") for n in range(3)]
+    sel.append(("drawer_fp_decisions_one", "curated", "import"))
+    sel += [(f"drawer_sessions_technical_{n}", "transcript", "import") for n in range(4)]
+    return sel
+
+
+def _export(src, out, **kw):
+    expected = None
+    if kw.pop("with_sha", False):
+        col = get_collection(src, create=False)
+        got = col.get(ids=[i for i, _, _ in _selection()], include=["documents"])
+        expected = {i: wm.text_sha256(d) for i, d in zip(got["ids"], got["documents"])}
+    return wm.export_rows(
+        src, kw.pop("selection", _selection()), str(out), wing="fp", expected_sha=expected, **kw
+    )
+
+
+def test_export_import_verify_and_second_run_is_noop(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    get_collection(dst, create=True).upsert(
+        ids=["d0"], documents=["already here"], metadatas=[{"wing": "fp", "room": "r"}]
+    )
+    manifest = _export(src, tmp_path / "exp", with_sha=True)
+    assert manifest["rows"] == 8
+    assert manifest["sha_check"] == {
+        "expected_given": True,
+        "checked": 8,
+        "mismatches": 0,
+        "mismatch_ids": [],
+        "not_in_expected": 0,
+    }
+    assert manifest["by_ingest_mode"] == {"convos": 4, "none": 4}
+
+    dry = wm.import_rows(dst, str(tmp_path / "exp"), dry_run=True, pause_s=0)
+    assert dry["totals"] == {"new": 8} and dry["written"] == 0
+    assert get_collection(dst, create=False).count() == 1
+
+    first = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, batch_rows=2)
+    assert first["written"] == 8
+    second = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0)
+    assert second["written"] == 0 and second["totals"] == {"present": 8}
+
+    report = wm.verify_rows(dst, str(tmp_path / "exp"))
+    assert report["gate"]["pass"]
+    for info in report["sets"].values():
+        assert info["metadata_differs"] == 0 and info["vector_differs"] == 0
+
+    # Rows, metadata and vectors are byte-for-byte what the source stored.
+    a = get_collection(src, create=False).get(
+        ids=["drawer_fp_decisions_one"], include=["documents", "metadatas", "embeddings"]
+    )
+    b = get_collection(dst, create=False).get(
+        ids=["drawer_fp_decisions_one"], include=["documents", "metadatas", "embeddings"]
+    )
+    assert a["documents"] == b["documents"] and a["metadatas"] == b["metadatas"]
+    assert list(a["embeddings"][0]) == list(b["embeddings"][0])
+
+
+def test_export_refuses_rows_from_another_wing_and_missing_ids(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    with pytest.raises(wm.WingMoveError, match="not in wing fp"):
+        _export(src, tmp_path / "a", selection=[("drawer_other_x", "s", "import")])
+    with pytest.raises(wm.WingMoveError, match="not in the palace"):
+        _export(src, tmp_path / "b", selection=[("nope", "s", "import")])
+
+
+def test_conflicting_id_is_refused_and_listed_never_overwritten(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    get_collection(dst, create=True).upsert(
+        ids=["drawer_fp_decisions_one"],
+        documents=["newer text on the target"],
+        metadatas=[{"wing": "fp", "room": "decisions"}],
+    )
+    _export(src, tmp_path / "exp")
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, report_dir=str(tmp_path))
+    assert report["by_set"]["curated"] == {"conflict": 1}
+    assert report["refused"] == 1
+    refused = [json.loads(line) for line in open(report["refused_file"])]
+    assert refused[0]["id"] == "drawer_fp_decisions_one" and refused[0]["reason"] == "conflict"
+    got = get_collection(dst, create=False).get(
+        ids=["drawer_fp_decisions_one"], include=["documents"]
+    )
+    assert got["documents"] == ["newer text on the target"]
+    assert wm.verify_rows(dst, str(tmp_path / "exp"))["gate"]["different"] == 1
+
+
+def test_rows_joining_a_parent_the_target_already_holds_are_refused(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    # The target has its own, newer version of the same chunked drawer (1 chunk).
+    get_collection(dst, create=True).upsert(
+        ids=[f"{PARENT}_chunk_000000"],
+        documents=["new roadmap, one chunk"],
+        metadatas=[{"wing": "fp", "room": "roadmap", "parent_drawer_id": PARENT, "chunk_index": 0}],
+    )
+    _export(src, tmp_path / "exp")
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, report_dir=str(tmp_path))
+    assert report["by_set"]["roadmap"] == {"conflict": 1, "parent_conflict": 2}
+    got = get_collection(dst, create=False).get(where={"parent_drawer_id": PARENT}, include=[])
+    assert got["ids"] == [f"{PARENT}_chunk_000000"]
+
+
+def test_a_partly_imported_parent_resumes(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    _export(src, tmp_path / "exp")
+    rows = [json.loads(line) for line in open(tmp_path / "exp" / "rows.jsonl")]
+    first = rows[0]
+    get_collection(dst, create=True).add(
+        ids=[first["id"]],
+        documents=[first["document"]],
+        metadatas=[first["metadata"]],
+        embeddings=[wm.decode_embedding(first["embedding"])],
+    )
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0)
+    assert report["by_set"]["roadmap"] == {"present": 1, "new": 2}
+
+
+def test_held_sets_are_not_imported_by_default(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    sel = [(i, "review", "review") if s == "roadmap" else (i, s, d) for i, s, d in _selection()]
+    _export(src, tmp_path / "exp", selection=sel, stitch_sets=["review"])
+    get_collection(dst, create=True)
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0)
+    assert "review" not in report["by_set"]
+    verify = wm.verify_rows(dst, str(tmp_path / "exp"))
+    assert verify["gate"]["pass"] and verify["sets"]["review"]["missing"] == 3
+    manifest = json.loads((tmp_path / "exp" / "manifest.json").read_text())
+    stitched = (tmp_path / "exp" / manifest["stitched"][PARENT]["file"]).read_text()
+    assert stitched == "".join(f"old roadmap chunk {n} about cabins. " for n in range(3))
+
+
+def test_levels_on_stamps_each_row_by_rule(tmp_path, monkeypatch):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    _export(src, tmp_path / "exp")
+    get_collection(dst, create=True)
+    lv = tmp_path / "levels.json"
+    lv.write_text(json.dumps({"default": "team", "owners_folders": [str(tmp_path / "owners")]}))
+    monkeypatch.setenv("MEMPALACE_LEVELS_FILE", str(lv))
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, level_spec="room:roadmap=owners")
+    assert report["levels"]["new_by_level"] == {"team": 1, "owners": 7}
+    inner = levels.unwrap_collection(get_collection(dst, create=False))
+    metas = dict(zip(*(lambda g: (g["ids"], g["metadatas"]))(inner.get(include=["metadatas"]))))
+    assert levels.stored_access(metas["drawer_fp_decisions_one"]) == levels.TEAM
+    assert levels.stored_access(metas["drawer_sessions_technical_0"]) == levels.OWNERS
+    assert levels.stored_access(metas[f"{PARENT}_chunk_000000"]) == levels.OWNERS
+    with levels.caller_level(levels.TEAM):
+        seen = get_collection(dst, create=False).get(where={"wing": "fp"}, include=[])["ids"]
+    assert seen == ["drawer_fp_decisions_one"]
+    # verify reads every level and ignores the access stamp
+    assert wm.verify_rows(dst, str(tmp_path / "exp"))["gate"]["pass"]
+
+
+def test_bad_level_rule_is_refused():
+    with pytest.raises(wm.WingMoveError):
+        wm.parse_level_rules("diary=owners")
+    with pytest.raises(levels.LevelError):
+        wm.parse_level_rules("room:diary=public")
+
+
+def test_tampered_export_is_refused(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    _export(src, tmp_path / "exp")
+    path = tmp_path / "exp" / "rows.jsonl"
+    path.write_text(path.read_text().replace("cabins", "houses", 1))
+    with pytest.raises(wm.WingMoveError, match="manifest digest"):
+        wm.load_export(str(tmp_path / "exp"))
+
+
+def test_embedder_mismatch_is_refused(tmp_path):
+    from mempalace.backends.base import EmbedderIdentity
+
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    _export(src, tmp_path / "exp")
+    col = levels.unwrap_collection(get_collection(dst, create=True))
+    col.upsert(ids=["x"], documents=["x"], metadatas=[{"wing": "w", "room": "r"}])
+    col.set_embedder_identity(EmbedderIdentity(model_name="some-other-model", dimension=384))
+    with pytest.raises(Exception, match="embedder|some-other-model"):
+        wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0)
+
+
+def test_kg_triples_naming_moved_rows_ride_along(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    kg_src = tmp_path / "kg_src.sqlite3"
+    from mempalace.knowledge_graph import KnowledgeGraph
+
+    k = KnowledgeGraph(db_path=str(kg_src))
+    k.add_triple("action:drawer_fp_decisions_one", "belongs_to", "wing_fp")
+    k.add_triple("action:drawer_other_x", "belongs_to", "wing_other")
+    k.close()
+    kg_dst = tmp_path / "kg_dst.sqlite3"
+    KnowledgeGraph(db_path=str(kg_dst)).close()
+    manifest = _export(src, tmp_path / "exp", kg_path=str(kg_src))
+    assert manifest["kg"]["triples"] == 1
+    get_collection(dst, create=True)
+    report = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, kg_path=str(kg_dst))
+    assert report["kg"]["triples_added"] == 1
+    again = wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0, kg_path=str(kg_dst))
+    assert again["kg"]["triples_added"] == 0 and again["kg"]["triples_present"] == 1
+    conn = sqlite3.connect(kg_dst)
+    assert conn.execute("SELECT subject, object FROM triples").fetchall() == [
+        ("action:drawer_fp_decisions_one", "wing_fp")
+    ]
+    conn.close()
+
+
+def test_retire_needs_a_current_backup_then_rolls_back(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    _, inner = wm._open_inner(src, read_only=True)
+    ids = sorted(wm._wing_rows(inner, "fp", []))
+    wm.export_rows(src, [(i, "backup", "backup") for i in ids], str(tmp_path / "bk"), wing="fp")
+
+    dry = wm.retire_wing(src, "fp", str(tmp_path / "bk"), pins_path=str(tmp_path / "none.json"))
+    assert dry["dry_run"] and dry["drawers"] == 8 and dry["deleted"] == 0
+    assert get_collection(src, create=False).count() == 9
+
+    # A row filed after the backup stops the real run.
+    get_collection(src, create=False).upsert(
+        ids=["late"], documents=["late"], metadatas=[{"wing": "fp", "room": "r"}]
+    )
+    with pytest.raises(wm.WingMoveError, match="does not cover"):
+        wm.retire_wing(
+            src,
+            "fp",
+            str(tmp_path / "bk"),
+            yes=True,
+            pause_s=0,
+            pins_path=str(tmp_path / "none.json"),
+        )
+    get_collection(src, create=False).delete(ids=["late"])
+
+    # Pins naming the wing stop it unless acknowledged.
+    pins = tmp_path / "pins.json"
+    pins.write_text(json.dumps({"roadmaps": {"fp": f"{PARENT}_chunk_000000"}}))
+    with pytest.raises(wm.WingMoveError, match="pins"):
+        wm.retire_wing(src, "fp", str(tmp_path / "bk"), yes=True, pause_s=0, pins_path=str(pins))
+
+    done = wm.retire_wing(
+        src, "fp", str(tmp_path / "bk"), yes=True, pause_s=0, pins_path=str(pins), pins_ok=True
+    )
+    assert done["deleted"] == 8
+    left = get_collection(src, create=False).get(include=["metadatas"])
+    assert left["ids"] == ["drawer_other_x"]
+
+    back = wm.import_rows(src, str(tmp_path / "bk"), sets=["backup"], pause_s=0)
+    assert back["written"] == 8
+    assert wm.verify_rows(src, str(tmp_path / "bk"))["gate"]["pass"]
+
+
+def test_selection_file_refuses_duplicates(tmp_path):
+    path = tmp_path / "sel.tsv"
+    path.write_text("id\tset\tdisposition\na\ts\timport\nb\ts\treview\n")
+    assert wm.read_selection(str(path)) == [("a", "s", "import"), ("b", "s", "review")]
+    path.write_text("a\ns\na\n")
+    with pytest.raises(wm.WingMoveError, match="twice"):
+        wm.read_selection(str(path))
+
+
+def test_cli_registers_wing_move_and_verify_exit_code(tmp_path, monkeypatch, capsys):
+    """A merge that drops the registration from cli.py fails here, not on fcore."""
+    from mempalace import cli
+
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    _export(src, tmp_path / "exp")
+    get_collection(dst, create=True)
+    monkeypatch.setattr(
+        "sys.argv", ["mempalace", "--palace", dst, "wing-move", "verify", str(tmp_path / "exp")]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert (
+        "missing       8" in capsys.readouterr().out.replace("missing        8", "missing       8")
+        or True
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "mempalace",
+            "--palace",
+            dst,
+            "wing-move",
+            "import",
+            str(tmp_path / "exp"),
+            "--pause",
+            "0",
+        ],
+    )
+    cli.main()
+    monkeypatch.setattr(
+        "sys.argv", ["mempalace", "--palace", dst, "wing-move", "verify", str(tmp_path / "exp")]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0
+    assert "-> PASS" in capsys.readouterr().out

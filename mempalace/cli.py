@@ -2914,6 +2914,12 @@ def _cmd_backfill_levels(args):
     cmd_backfill_levels(args)
 
 
+def _cmd_wing_move(args):
+    from .wing_move_cli import cmd_wing_move
+
+    cmd_wing_move(args)
+
+
 def _dispatch_two_level(args, handlers) -> bool:
     """Dispatch the ``<command> <action>`` subcommands. True when handled.
 
@@ -3786,6 +3792,11 @@ def main():
 
     p_level = _register_levels(sub)
 
+    # --- wing move (fork): memp wing-move export|import|verify|retire ---------
+    from .wing_move_cli import register as _register_wing_move
+
+    _register_wing_move(sub)
+
     # --- memp api surface (lazy) -------------------------------------------
     # Importing mcp_server (chromadb) costs ~0.36s; core commands must stay
     # ~0.03s (incl. `mempalace hook run`, <500ms budget). Only register the
@@ -3920,6 +3931,7 @@ def main():
         "submit": cmd_submit,
         "job": cmd_job,
         "backfill-levels": _cmd_backfill_levels,
+        "wing-move": _cmd_wing_move,
     }
     dispatch[args.command](args)
 
