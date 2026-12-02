@@ -2888,7 +2888,15 @@ def _reconfigure_stdio_utf8_on_windows():
 # SQLite, whole-palace rebuilds, replication). With levels on they need an
 # owners-level session; with levels off this is a no-op.
 _OWNERS_ONLY_COMMANDS = frozenset(
-    {"repair", "repair-status", "migrate", "migrate-wings", "palace", "backfill-levels"}
+    {
+        "repair",
+        "repair-status",
+        "migrate",
+        "migrate-wings",
+        "palace",
+        "backfill-levels",
+        "wing-move",
+    }
 )
 
 

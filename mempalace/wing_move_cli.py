@@ -17,7 +17,8 @@ import   target palace. Adds absent rows only; refuses an id with other text and
          row whose parent drawer already holds other rows. Short batches under
          the palace lock. --dry-run counts without writing.
 verify   target palace, read-only. same / missing / different per set; exit 0
-         only when every row of every 'import' set is the same.
+         only when every row of every 'import' and 'backup' set is the same
+         (an export with neither kind of set never passes).
 retire   source palace. Removes a wing; dry-run unless --yes, and --yes needs a
          backup export (export --whole-wing) that matches the wing as it is now.
 """
@@ -124,9 +125,15 @@ def _palace_path(args) -> str:
     return MempalaceConfig().palace_path
 
 
-def _kg_default(palace: str) -> str:  # noqa: ARG001 - the KG follows HOME, not --palace
+def _kg_path(args, palace: str) -> str:
+    """``--kg``, else the palace's own KG when ``--palace`` is given (as the MCP
+    server resolves it), else the default ``~/.mempalace`` one."""
     from .knowledge_graph import DEFAULT_KG_PATH
 
+    if getattr(args, "kg", None):
+        return os.path.abspath(os.path.expanduser(args.kg))
+    if getattr(args, "palace", None):
+        return os.path.join(palace, "knowledge_graph.sqlite3")
     return DEFAULT_KG_PATH
 
 
@@ -166,7 +173,7 @@ def _export(args, palace, wm) -> None:
     else:
         selection = wm.read_selection(args.select)
     expected = wm.read_expected_sha(args.expected_sha) if args.expected_sha else None
-    kg = None if args.no_kg else (args.kg or _kg_default(palace))
+    kg = None if args.no_kg else _kg_path(args, palace)
     manifest = wm.export_rows(
         palace,
         selection,
@@ -209,7 +216,7 @@ def _import(args, palace, wm) -> None:
         level_spec=args.levels,
         reembed=args.reembed,
         import_kg=not args.no_kg,
-        kg_path=args.kg,
+        kg_path=_kg_path(args, palace),
         report_dir=args.report_dir,
         progress=_say,
     )
@@ -224,7 +231,10 @@ def _import(args, palace, wm) -> None:
     print("totals:", json.dumps(report["totals"], sort_keys=True))
     lv = report["levels"]
     if lv["active"]:
-        print(f"levels on: rules {lv['rules']}; new rows by level {lv['new_by_level']}")
+        if report["dry_run"]:
+            print(f"levels on: rules {lv['rules']}; new rows by rule {lv['planned_by_rule']}")
+        else:
+            print(f"levels on: rules {lv['rules']}; new rows as stamped {lv['new_by_level']}")
     else:
         print("levels off: rows keep their metadata as exported")
     print("kg:", json.dumps(report["kg"], sort_keys=True))
@@ -256,6 +266,8 @@ def _verify(args, palace, wm) -> None:
             )
         gate = report["gate"]
         verdict = "PASS" if gate["pass"] else "FAIL"
+        if not gate["sets"]:
+            print("gate: this export has no import or backup set, nothing to pass -> FAIL")
         print(
             f"gate ({', '.join(gate['sets'])}): missing {gate['missing']}, "
             f"different {gate['different']} -> {verdict}"
@@ -271,7 +283,7 @@ def _retire(args, palace, wm) -> None:
         yes=args.yes,
         batch_rows=args.batch,
         pause_s=args.pause,
-        kg_path=args.kg,
+        kg_path=_kg_path(args, palace),
         pins_path=args.pins,
         pins_ok=args.pins_ok,
         progress=_say,
@@ -282,7 +294,8 @@ def _retire(args, palace, wm) -> None:
     head = "DRY RUN, nothing deleted" if report["dry_run"] else f"deleted {report['deleted']}"
     print(f"retire wing {report['wing']} in {report['palace']}: {head}")
     print(
-        f"  drawers {report['drawers']} (FTS rows {report['fts_rows']}), closets in wing {report['closets_in_wing']}"
+        f"  drawers {report['drawers']} (their FTS rows go with them), "
+        f"closets in wing {report['closets_in_wing']}"
     )
     print("  by room:", json.dumps(report["by_room"]))
     print("  by ingest_mode:", json.dumps(report["by_ingest_mode"]))

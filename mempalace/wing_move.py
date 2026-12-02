@@ -24,7 +24,12 @@ move. Four steps, each a ``mempalace wing-move`` subcommand:
   row of every ``import`` set is the same.
 * **retire** (source palace): removes the wing, dry-run by default. It refuses
   unless a backup export of the whole wing matches the wing as it is now, id
-  for id and sha for sha, so a row filed after the backup stops it.
+  for id and sha for sha, so a row filed after the backup stops it; each
+  batch re-checks the sha under the lock. Closets (the index layer) are not
+  carried, so a wing that has closets is refused.
+
+Every subcommand opens the palace without the level filter, so on a levels
+palace the CLI requires an owners-level session.
 
 Nothing here summarises, trims or re-chunks: rows move whole and verbatim.
 Vectors are shipped as the stored float32 bytes; the import refuses a target
@@ -130,14 +135,17 @@ def read_selection(path: str) -> list[tuple[str, str, str]]:
     """
     out: list[tuple[str, str, str]] = []
     seen: set[str] = set()
+    first = True
     with open(path, encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
-            line = line.rstrip("\n")
+            line = line.rstrip("\r\n")
             if not line.strip() or line.startswith("#"):
                 continue
             cols = line.split("\t")
-            if lineno == 1 and cols[0] == "id":
+            if first and cols[0].strip() == "id":
+                first = False
                 continue
+            first = False
             doc_id = cols[0].strip()
             set_name = (cols[1].strip() if len(cols) > 1 else "") or "default"
             disposition = (cols[2].strip() if len(cols) > 2 else "") or "import"
@@ -158,13 +166,15 @@ def read_expected_sha(path: str) -> dict[str, str]:
         for line in f:
             if line.startswith("#") or not line.strip():
                 continue
-            cols = line.rstrip("\n").split("\t")
+            cols = line.rstrip("\r\n").split("\t")
             if header is None:
                 header = cols
                 if "id" not in header or "sha256" not in header:
                     raise WingMoveError(f"{path}: header needs id and sha256 columns")
                 continue
             row = dict(zip(header, cols))
+            if "id" not in row or "sha256" not in row:
+                raise WingMoveError(f"{path}: short row {cols[:2]}")
             out[row["id"]] = row["sha256"]
     return out
 
@@ -224,6 +234,21 @@ def _wing_rows(col, wing: str, include: list[str]) -> dict[str, dict]:
 # ---------------------------------------------------------------------------
 
 
+def _kg_entity_id(name: str) -> str:
+    """``KnowledgeGraph._entity_id``: how a name is stored as an entity id."""
+    return name.lower().replace(" ", "_").replace("'", "")
+
+
+def _kg_names(ids: Iterable[str]) -> set[str]:
+    """Every form a drawer id takes as a triple subject or object."""
+    names: set[str] = set()
+    for doc_id in ids:
+        for name in (doc_id, f"action:{doc_id}"):
+            names.add(name)
+            names.add(_kg_entity_id(name))
+    return names
+
+
 def _kg_rows(kg_path: str, ids: set[str]) -> tuple[list[dict], list[dict]]:
     """Triples naming a selected drawer (as ``action:<id>``, bare, or source) + their entities."""
     if not os.path.exists(kg_path):
@@ -232,21 +257,18 @@ def _kg_rows(kg_path: str, ids: set[str]) -> tuple[list[dict], list[dict]]:
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(triples)")}
-        names: set[str] = set()
-        for doc_id in ids:
-            names.add(doc_id)
-            names.add(f"action:{doc_id}")
         triples: dict[str, dict] = {}
-        name_list = sorted(names)
-        for chunk in _chunked(name_list, 400):
+        for chunk in _chunked(sorted(_kg_names(ids)), 400):
             marks = ",".join("?" for _ in chunk)
-            clauses = [f"subject IN ({marks})", f"object IN ({marks})"]
-            params = list(chunk) + list(chunk)
-            if "source_drawer_id" in cols:
-                clauses.append(f"source_drawer_id IN ({marks})")
-                params += list(chunk)
-            for row in conn.execute(f"SELECT * FROM triples WHERE {' OR '.join(clauses)}", params):
+            sql = f"SELECT * FROM triples WHERE subject IN ({marks}) OR object IN ({marks})"
+            for row in conn.execute(sql, list(chunk) + list(chunk)):
                 triples[row["id"]] = dict(row)
+        if "source_drawer_id" in cols:
+            for chunk in _chunked(sorted(ids), 400):
+                marks = ",".join("?" for _ in chunk)
+                sql = f"SELECT * FROM triples WHERE source_drawer_id IN ({marks})"
+                for row in conn.execute(sql, chunk):
+                    triples[row["id"]] = dict(row)
         entity_ids = set()
         for t in triples.values():
             entity_ids.add(t["subject"])
@@ -259,6 +281,37 @@ def _kg_rows(kg_path: str, ids: set[str]) -> tuple[list[dict], list[dict]]:
         return [triples[k] for k in sorted(triples)], [entities[k] for k in sorted(entities)]
     finally:
         conn.close()
+
+
+def _chunk_index(meta: dict) -> int:
+    try:
+        return int(meta.get("chunk_index") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _check_whole_parents(inner, selection: list[tuple[str, str, str]], rows: dict) -> None:
+    """Refuse a selection that splits a chunked drawer.
+
+    A stitched read joins every chunk of a parent, so moving some chunks (or
+    putting them in sets that import differently) leaves a cut-off drawer.
+    """
+    set_of = {doc_id: set_name for doc_id, set_name, _ in selection}
+    parents = sorted({p for p in (logical_parent(r["metadatas"]) for r in rows.values()) if p})
+    split: list[str] = []
+    for parent in parents:
+        got = inner.get(where={"$or": [{key: parent} for key in PARENT_KEYS]}, include=[])
+        group = set(got.get("ids") or [])
+        sets = {set_of.get(i) for i in group}
+        if None in sets or len(sets) > 1:
+            unselected = sum(1 for i in group if i not in set_of)
+            split.append(
+                f"{parent} ({len(group)} chunks, {unselected} not selected, sets {sorted(s for s in sets if s)})"
+            )
+    if split:
+        raise WingMoveError(
+            f"{len(split)} chunked drawer(s) would be split; select every chunk, in one set: {split[:3]}"
+        )
 
 
 def export_rows(
@@ -291,6 +344,7 @@ def export_rows(
         raise WingMoveError(
             f"{len(missing)} selected id(s) are not in the palace (first: {missing[:5]})"
         )
+    _check_whole_parents(inner, selection, rows)
 
     sets: dict[str, dict] = {}
     by_set: Counter = Counter()
@@ -337,10 +391,7 @@ def export_rows(
             by_set_room_mode[(set_name, room, mode)] += 1
             if set_name in stitch:
                 parent = logical_parent(meta) or doc_id
-                index = meta.get("chunk_index")
-                stitch_groups[parent].append(
-                    (int(index) if isinstance(index, int) else 0, doc_id, document)
-                )
+                stitch_groups[parent].append((_chunk_index(meta), doc_id, document))
             record = {
                 "id": doc_id,
                 "set": set_name,
@@ -359,6 +410,13 @@ def export_rows(
         tmp_rows.unlink()
         raise WingMoveError(
             f"{len(no_vector)} row(s) have no stored vector (first: {no_vector[:5]})"
+        )
+    if sha_mismatch or no_expected:
+        tmp_rows.unlink()
+        raise WingMoveError(
+            f"expected-sha check failed: {len(sha_mismatch)} row(s) differ "
+            f"(first: {sha_mismatch[:5]}), {len(no_expected)} not in the list "
+            f"(first: {no_expected[:5]})"
         )
     tmp_rows.rename(out / ROWS_FILE)
 
@@ -688,10 +746,18 @@ def import_rows(
                         f"{written} rows written so far. Re-run later: rows already written are skipped."
                     ) from None
                 time.sleep(min(30.0, 2.0 * attempt))
+        if levels_on and new_rows:
+            if dry_run:
+                for row in new_rows:
+                    level_counts[levels.level_label(row_level(row, rules))] += 1
+            else:
+                # What was stamped, read back: the wrapper may have made a row
+                # more private than its rule (an owners source folder).
+                stamped = _get_rows(inner, [r["id"] for r in new_rows], ["metadatas"])
+                for got in stamped.values():
+                    level_counts[levels.level_label(levels.stored_access(got["metadatas"]))] += 1
         for row, status, target_sha in classified:
             status_counts[row["set"]][status] += 1
-            if status == "new" and levels_on:
-                level_counts[levels.level_label(row_level(row, rules))] += 1
             if status in ("conflict", "parent_conflict"):
                 refused.append(
                     {
@@ -727,7 +793,7 @@ def import_rows(
         "levels": {
             "active": levels_on,
             "rules": rules if levels_on else None,
-            "new_by_level": dict(level_counts),
+            ("planned_by_rule" if dry_run else "new_by_level"): dict(level_counts),
         },
         "batches": len(batches),
         "by_set": {s: dict(c) for s, c in sorted(status_counts.items())},
@@ -756,7 +822,7 @@ def _import_kg(
     path = Path(export_dir) / manifest["kg"]["file"]
     if manifest.get("kg_file_sha256") and _file_sha256(path) != manifest["kg_file_sha256"]:
         raise WingMoveError(f"{path} does not match the manifest digest")
-    names = set(only_ids) | {f"action:{i}" for i in only_ids}
+    names = _kg_names(only_ids)
     entities: list[dict] = []
     triples: list[dict] = []
     with open(path, encoding="utf-8") as f:
@@ -879,7 +945,8 @@ def verify_rows(palace_path: str, export_dir: str) -> dict:
             "sets": sorted(gated),
             "missing": gate_missing,
             "different": gate_different,
-            "pass": gate_missing == 0 and gate_different == 0,
+            # An export with no gated set proves nothing: it must not pass.
+            "pass": bool(gated) and gate_missing == 0 and gate_different == 0,
         },
         "problems": {s: v for s, v in problems.items()},
     }
@@ -993,7 +1060,6 @@ def retire_plan(
         "drawers": len(live),
         "by_room": dict(sorted(rooms.items())),
         "by_ingest_mode": dict(sorted(modes.items())),
-        "fts_rows": len(live),
         "closets_in_wing": closets,
         "kg_triples_naming_rows": kg_triples,
         "kg_triples_naming_wing": kg_wing_triples,
@@ -1010,7 +1076,7 @@ def retire_plan(
             "covers_wing": not not_in_backup and not changed,
         },
         "_delete_ids": sorted(live_ids),
-        "_closet_ids": closet_ids,
+        "_backup_sha": backup_sha,
     }
 
 
@@ -1032,7 +1098,7 @@ def retire_wing(
 
     plan = retire_plan(palace_path, wing, backup_dir, kg_path=kg_path, pins_path=pins_path)
     delete_ids = plan.pop("_delete_ids")
-    closet_ids = plan.pop("_closet_ids")
+    backup_sha = plan.pop("_backup_sha")
     plan["dry_run"] = not yes
     plan["deleted"] = 0
     if not yes:
@@ -1042,6 +1108,11 @@ def retire_wing(
             f"the backup at {backup_dir} does not cover wing {wing} as it is now "
             f"({plan['backup']['not_in_backup']} row(s) not in it, "
             f"{plan['backup']['text_changed_since_backup']} changed); take a fresh backup export"
+        )
+    if plan["closets_in_wing"]:
+        raise WingMoveError(
+            f"wing {wing} has {plan['closets_in_wing']} closet(s); wing-move does not carry "
+            "closets, so retiring would lose them. Move or rebuild them first."
         )
     if plan["pins"] and not pins_ok:
         raise WingMoveError(
@@ -1057,13 +1128,28 @@ def retire_wing(
         while True:
             try:
                 with mine_palace_lock(palace_path, wait_seconds=lock_wait):
-                    # Re-check under the lock: only rows still in this wing go.
-                    still = inner.get(ids=chunk, include=["metadatas"])
-                    mine = [
-                        i
-                        for i, m in zip(still.get("ids") or [], still.get("metadatas") or [])
-                        if (m or {}).get("wing") == wing
-                    ]
+                    # Re-check under the lock: a row goes only while it is still
+                    # in this wing AND still holds the text the backup holds.
+                    still = inner.get(ids=chunk, include=["documents", "metadatas"])
+                    mine: list[str] = []
+                    changed: list[str] = []
+                    for i, doc, m in zip(
+                        still.get("ids") or [],
+                        still.get("documents") or [],
+                        still.get("metadatas") or [],
+                    ):
+                        if (m or {}).get("wing") != wing:
+                            continue
+                        if text_sha256(doc or "") != backup_sha.get(i):
+                            changed.append(i)
+                        else:
+                            mine.append(i)
+                    if changed:
+                        raise WingMoveError(
+                            f"{len(changed)} row(s) changed since the backup (first: {changed[:5]}); "
+                            f"stopped at batch {number}/{len(batches)} with {deleted} deleted, all of "
+                            "them in the backup. Take a fresh backup export and re-run."
+                        )
                     if mine:
                         inner.delete(ids=mine)
                 break
@@ -1079,12 +1165,5 @@ def retire_wing(
             progress(f"batch {number}/{len(batches)}: {deleted} deleted")
         if pause_s > 0 and number < len(batches):
             time.sleep(pause_s)
-    if closet_ids:
-        _, closet_inner = _open_inner(
-            palace_path, read_only=False, collection_name="mempalace_closets"
-        )
-        with mine_palace_lock(palace_path, wait_seconds=lock_wait):
-            closet_inner.delete(ids=closet_ids)
     plan["deleted"] = deleted
-    plan["closets_deleted"] = len(closet_ids)
     return plan

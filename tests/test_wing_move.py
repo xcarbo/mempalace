@@ -373,3 +373,161 @@ def test_cli_registers_wing_move_and_verify_exit_code(tmp_path, monkeypatch, cap
         cli.main()
     assert exc.value.code == 0
     assert "-> PASS" in capsys.readouterr().out
+
+
+# --- review findings (2026-12-02) ---------------------------------------------
+
+
+def test_export_refuses_to_split_a_chunked_drawer(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    part = [(f"{PARENT}_chunk_000000", "roadmap", "import")]
+    with pytest.raises(wm.WingMoveError, match="would be split"):
+        _export(src, tmp_path / "a", selection=part)
+    across = [(f"{PARENT}_chunk_{n:06d}", "a" if n else "b", "import") for n in range(3)]
+    with pytest.raises(wm.WingMoveError, match="would be split"):
+        _export(src, tmp_path / "b", selection=across)
+    assert not (tmp_path / "b" / "rows.jsonl").exists()
+
+
+def test_export_refuses_an_expected_sha_mismatch(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    expected = {i: "0" * 64 for i, _, _ in _selection()}
+    with pytest.raises(wm.WingMoveError, match="expected-sha check failed"):
+        wm.export_rows(src, _selection(), str(tmp_path / "x"), wing="fp", expected_sha=expected)
+    assert not (tmp_path / "x" / "rows.jsonl").exists()
+
+
+def test_verify_never_passes_without_a_gated_set(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    sel = [(i, "review", "review") for i, _, _ in _selection()]
+    _export(src, tmp_path / "exp", selection=sel)
+    get_collection(dst, create=True)
+    wm.import_rows(dst, str(tmp_path / "exp"), sets=["review"], pause_s=0)
+    report = wm.verify_rows(dst, str(tmp_path / "exp"))
+    assert report["gate"]["sets"] == [] and report["gate"]["pass"] is False
+
+
+def _backup(src, out):
+    _, inner = wm._open_inner(src, read_only=True)
+    ids = sorted(wm._wing_rows(inner, "fp", []))
+    wm.export_rows(src, [(i, "backup", "backup") for i in ids], str(out), wing="fp")
+
+
+def test_retire_stops_on_a_row_changed_after_the_plan(tmp_path, monkeypatch):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    _backup(src, tmp_path / "bk")
+    real_plan = wm.retire_plan
+
+    def plan_then_edit(*a, **kw):
+        plan = real_plan(*a, **kw)
+        # The edit lands after the plan was taken, before the deletes.
+        get_collection(src, create=False).upsert(
+            ids=["drawer_sessions_technical_3"],
+            documents=["edited after the backup"],
+            metadatas=[{"wing": "fp", "room": "technical", "ingest_mode": "convos"}],
+        )
+        return plan
+
+    monkeypatch.setattr(wm, "retire_plan", plan_then_edit)
+    with pytest.raises(wm.WingMoveError, match="changed since the backup"):
+        wm.retire_wing(
+            src,
+            "fp",
+            str(tmp_path / "bk"),
+            yes=True,
+            pause_s=0,
+            batch_rows=100,
+            pins_path=str(tmp_path / "none.json"),
+        )
+    got = get_collection(src, create=False).get(
+        ids=["drawer_sessions_technical_3"], include=["documents"]
+    )
+    assert got["documents"] == ["edited after the backup"]
+
+
+def test_retire_refuses_a_wing_with_closets(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    get_collection(src, collection_name="mempalace_closets", create=True).upsert(
+        ids=["closet_fp_1"], documents=["index line"], metadatas=[{"wing": "fp", "room": "r"}]
+    )
+    _backup(src, tmp_path / "bk")
+    with pytest.raises(wm.WingMoveError, match="closet"):
+        wm.retire_wing(
+            src, "fp", str(tmp_path / "bk"), yes=True, pins_path=str(tmp_path / "none.json")
+        )
+
+
+def test_kg_names_follow_the_entity_id_rules(tmp_path):
+    from mempalace.knowledge_graph import KnowledgeGraph
+
+    kg = tmp_path / "kg.sqlite3"
+    k = KnowledgeGraph(db_path=str(kg))
+    k.add_triple("action:drawer_fp_Decisions_AB12", "belongs_to", "wing_fp")
+    k.close()
+    triples, entities = wm._kg_rows(str(kg), {"drawer_fp_Decisions_AB12"})
+    assert len(triples) == 1 and len(entities) == 2
+
+
+def test_selection_header_after_a_comment_and_crlf(tmp_path):
+    path = tmp_path / "sel.tsv"
+    path.write_bytes(b"# generated\r\nid\tset\tdisposition\r\na\ts\timport\r\n")
+    assert wm.read_selection(str(path)) == [("a", "s", "import")]
+    short = tmp_path / "sha.tsv"
+    short.write_text("id\tsha256\nonly-an-id\n")
+    with pytest.raises(wm.WingMoveError, match="short row"):
+        wm.read_expected_sha(str(short))
+
+
+def test_cli_needs_owners_on_a_levels_palace(tmp_path, monkeypatch):
+    from mempalace import cli
+
+    dst = _palace(tmp_path, "dst")
+    get_collection(dst, create=True)
+    lv = tmp_path / "levels.json"
+    lv.write_text(json.dumps({"default": "team", "owners_folders": [str(tmp_path / "o")]}))
+    monkeypatch.setenv("MEMPALACE_LEVELS_FILE", str(lv))
+    monkeypatch.setenv("MEMPALACE_LEVEL", "team")
+    monkeypatch.setattr(
+        "sys.argv", ["mempalace", "--palace", dst, "wing-move", "verify", str(tmp_path / "x")]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 3
+
+
+def test_cli_with_palace_flag_uses_that_palaces_kg(tmp_path, monkeypatch):
+    from mempalace import cli
+    from mempalace.knowledge_graph import KnowledgeGraph
+
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    k = KnowledgeGraph(db_path=str(tmp_path / "kg_src.sqlite3"))
+    k.add_triple("action:drawer_fp_decisions_one", "belongs_to", "wing_fp")
+    k.close()
+    _export(src, tmp_path / "exp", kg_path=str(tmp_path / "kg_src.sqlite3"))
+    get_collection(dst, create=True)
+    KnowledgeGraph(db_path=str(tmp_path / "dst" / "knowledge_graph.sqlite3")).close()
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "mempalace",
+            "--palace",
+            dst,
+            "wing-move",
+            "import",
+            str(tmp_path / "exp"),
+            "--pause",
+            "0",
+        ],
+    )
+    cli.main()
+    conn = sqlite3.connect(tmp_path / "dst" / "knowledge_graph.sqlite3")
+    assert conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 1
+    conn.close()
