@@ -1238,4 +1238,12 @@ def test_wing_routing_routes_hooks_and_refuses_writes_only_when_set(tmp_path, mo
     for tool in ("def tool_add_drawer", "def _update_drawer_locked", "def tool_diary_write"):
         body = src.split(tool, 1)[1].split("\ndef ", 1)[0]
         assert "_refused_wing_error(" in body, f"FORK DELTA REVERTED: {tool} lost the refusal"
+    for mod, marker in (
+        ("mempalace.miner", "refused_write_error(wing)"),
+        ("mempalace.convo_miner", "refused_write_error(wing)"),
+        ("mempalace.service", "route_hook_wing("),
+    ):
+        assert marker in inspect.getsource(__import__(mod, fromlist=["x"])), (
+            f"FORK DELTA REVERTED: {mod} lost its wing_routing check"
+        )
     wing_routing._cache.clear()

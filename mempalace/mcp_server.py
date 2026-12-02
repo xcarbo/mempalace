@@ -3248,10 +3248,14 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
 
 
 def _refused_wing_error(wing) -> Optional[str]:
-    """This palace's ``wing_routing`` refusal for a write into ``wing`` (fork)."""
+    """This palace's ``wing_routing`` refusal for a write into ``wing`` (fork).
+
+    Reads the config file itself (re-read when it changes), not the
+    ``_config`` loaded at import, so the daemon and the API follow an edit.
+    """
     from .wing_routing import refused_write_error
 
-    return refused_write_error(wing, getattr(_config, "_file_config", None))
+    return refused_write_error(wing, getattr(_config, "_config_file", None))
 
 
 def tool_add_drawer(

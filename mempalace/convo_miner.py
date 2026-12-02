@@ -1015,6 +1015,16 @@ def mine_convos(
     """
     # Here, not at module top, so importing convo_miner doesn't load miner.
     from .miner import _cleanup_mine_pid_file
+    from .wing_routing import refused_write_error
+
+    # Fork: hook ingest passes an already-routed wing; this stops a hand-run
+    # `mine --mode convos --wing <refused>` before anything is read or locked.
+    wing = _resolve_wing(Path(convo_dir).expanduser().resolve(), wing)
+    refused = refused_write_error(wing)
+    if refused:
+        print(f"  ! Not mining {convo_dir}: {refused}", file=sys.stderr)
+        _cleanup_mine_pid_file()
+        return None
 
     try:
         if dry_run:

@@ -1929,6 +1929,14 @@ def _mine_impl(
     cfg_min_chunk_size = palace_config.min_chunk_size
 
     wing = wing_override or config["wing"]
+    from .wing_routing import refused_write_error
+
+    refused = refused_write_error(wing)
+    if refused:
+        # A project another palace keeps (the MEMPAL_DIR hook mine, `mine`,
+        # tool_mine, tool_sync and daemon mine jobs all land here): file nothing.
+        print(f"  ! Not mining {project_path}: {refused}", file=sys.stderr)
+        return None
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
     exclude_patterns = config.get("exclude_patterns", [])
 

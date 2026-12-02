@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
@@ -42,6 +43,7 @@ CONFIG_KEY = "wing_routing"
 DEFAULT_ROUTE = "sessions"
 
 _cache: dict = {}
+_warned: set = set()
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,18 @@ class WingRouting:
     refused: frozenset
     refused_to: str
     hint: str
+
+
+def wing_key(wing: str) -> str:
+    """How refused wings compare: case-blind, a leading ``wing_`` ignored."""
+    key = str(wing).strip().casefold()
+    return key[5:] if key.startswith("wing_") else key
+
+
+def _warn_once(message: str) -> None:
+    if message not in _warned:
+        _warned.add(message)
+        print(f"  ! wing_routing: {message}", file=sys.stderr)
 
 
 def _norm(path: str) -> str:
@@ -66,12 +80,19 @@ def from_dict(raw) -> Optional[WingRouting]:
     """Parse the config value. ``None`` (no routing) for an absent or empty key."""
     if not isinstance(raw, dict) or not raw:
         return None
-    refused = frozenset(
-        str(w).strip() for w in raw.get("refused_wings") or [] if isinstance(w, str) and w.strip()
-    )
+    refused = {
+        wing_key(w) for w in raw.get("refused_wings") or [] if isinstance(w, str) and w.strip()
+    }
     refused_to = str(raw.get("refused_to") or DEFAULT_ROUTE).strip() or DEFAULT_ROUTE
-    if refused_to in refused:
+    if wing_key(refused_to) in refused:
+        _warn_once(f"refused_to {refused_to!r} is itself refused; using {DEFAULT_ROUTE!r}")
         refused_to = DEFAULT_ROUTE
+    if wing_key(refused_to) in refused:
+        # The palace must keep the wing it routes into, or every routed
+        # diary would be refused and lost.
+        _warn_once(f"{refused_to!r} is where refused wings go, so it is not refused")
+        refused.discard(wing_key(refused_to))
+    refused = frozenset(refused)
     prefixes = []
     for entry in raw.get("path_prefixes") or []:
         if not isinstance(entry, dict):
@@ -80,7 +101,7 @@ def from_dict(raw) -> Optional[WingRouting]:
         wing = entry.get("wing") or refused_to
         if not isinstance(prefix, str) or not prefix.strip() or not isinstance(wing, str):
             continue
-        if wing in refused:
+        if wing_key(wing) in refused:
             wing = refused_to
         forms = {_norm(os.path.expanduser(prefix))}
         try:
@@ -92,6 +113,8 @@ def from_dict(raw) -> Optional[WingRouting]:
                 prefixes.append((form, claude_encode(form), wing))
     if not refused and not prefixes:
         return None
+    # Longest prefix first, so a nested prefix beats the broader one around it.
+    prefixes.sort(key=lambda entry: len(entry[0]), reverse=True)
     hint = str(raw.get("refused_hint") or "").strip()
     return WingRouting(tuple(prefixes), refused, refused_to, hint)
 
@@ -100,15 +123,14 @@ def _config_file() -> Path:
     return Path(os.path.expanduser("~/.mempalace")) / "config.json"
 
 
-def load(file_config: Optional[dict] = None) -> Optional[WingRouting]:
+def load(config_file=None) -> Optional[WingRouting]:
     """This palace's routing, or ``None``. Cached per config file and mtime.
 
-    ``file_config`` (a loaded ``config.json`` dict, e.g. ``MempalaceConfig._file_config``)
-    skips the file read.
+    ``config_file`` (default ``~/.mempalace/config.json``) is re-read whenever
+    it changes, so a long-lived process (the daemon, the API) follows an edit
+    without a restart.
     """
-    if file_config is not None:
-        return from_dict(file_config.get(CONFIG_KEY))
-    path = _config_file()
+    path = Path(config_file) if config_file else _config_file()
     try:
         stat = path.stat()
     except OSError:
@@ -150,10 +172,33 @@ def _encoded_wing(routing: WingRouting, transcript_path: Optional[str]) -> Optio
     if not match:
         return None
     folder = match.group(1)
-    for _, encoded, wing in routing.prefixes:
-        if folder == encoded or folder.startswith(encoded + "-"):
+    for prefix, encoded, wing in routing.prefixes:
+        if folder == encoded:
+            return wing
+        if folder.startswith(encoded + "-") and not _sibling_owns(prefix, folder):
             return wing
     return None
+
+
+def _sibling_owns(prefix: str, folder: str) -> bool:
+    """True when ``folder`` is the encoding of a sibling of ``prefix``.
+
+    Claude Code encodes ``/``, ``-``, ``_`` and ``.`` alike, so the folder of
+    ``.../forgepoint-tools`` also starts with ``.../forgepoint`` + ``-``. A
+    sibling that exists and whose own encoding the folder starts with owns it.
+    """
+    parent, _, base = prefix.rpartition("/")
+    try:
+        names = os.listdir(parent or "/")
+    except OSError:
+        return False
+    for name in names:
+        if name == base or not name.startswith(base):
+            continue
+        sibling = claude_encode(f"{parent}/{name}")
+        if folder == sibling or folder.startswith(sibling + "-"):
+            return True
+    return False
 
 
 def route_hook_wing(
@@ -170,17 +215,17 @@ def route_hook_wing(
     by_path = _prefix_wing(routing, paths) or _encoded_wing(routing, transcript_path)
     if by_path:
         return by_path
-    if wing and wing in routing.refused:
+    if wing and wing_key(wing) in routing.refused:
         return routing.refused_to
     return wing
 
 
-def refused_write_error(wing: Optional[str], file_config: Optional[dict] = None) -> Optional[str]:
+def refused_write_error(wing: Optional[str], config_file=None) -> Optional[str]:
     """One line refusing a write into a refused wing, or ``None`` to allow it."""
     if not wing:
         return None
-    routing = load(file_config)
-    if routing is None or wing not in routing.refused:
+    routing = load(config_file)
+    if routing is None or wing_key(wing) not in routing.refused:
         return None
     hint = f" {routing.hint}" if routing.hint else ""
     return f"wing {wing} is not kept in this palace (wing_routing.refused_wings).{hint}"

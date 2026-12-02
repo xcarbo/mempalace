@@ -1788,8 +1788,15 @@ def _wing_from_transcript_path(transcript_path: str) -> str:
     routing = wing_routing.load()
     if routing is None:
         return wing
+    # The encoded folder is only a fallback: with a cwd in the transcript the
+    # cwd route above already decided, and the folder name is ambiguous
+    # (``forgepoint-tools`` encodes like ``forgepoint/tools``).
+    has_cwd = next(iter(_jsonl_cwds(transcript_path)), None) is not None
     return (
-        wing_routing.route_hook_wing(wing, transcript_path=transcript_path, routing=routing) or wing
+        wing_routing.route_hook_wing(
+            wing, transcript_path=None if has_cwd else transcript_path, routing=routing
+        )
+        or wing
     )
 
 

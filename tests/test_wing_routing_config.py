@@ -129,11 +129,15 @@ def palace(monkeypatch, config, palace_path, kg):
 
 
 def _refuse(config, wings, hint="ForgePoint lives on fcore."):
-    config._file_config["wing_routing"] = {
+    """Edit the config FILE after the server loaded it: the refusal must follow."""
+    data = json.loads(config._config_file.read_text(encoding="utf-8"))
+    data["wing_routing"] = {
         "refused_wings": wings,
         "refused_to": "sessions",
         "refused_hint": hint,
     }
+    config._config_file.write_text(json.dumps(data), encoding="utf-8")
+    wing_routing._cache.clear()
 
 
 def test_refused_wing_writes_fail_with_one_line(palace, config):
@@ -159,12 +163,15 @@ def test_refused_wing_writes_fail_with_one_line(palace, config):
     assert palace.tool_add_drawer(wing="sessions", room="r", content="still fine")["success"]
 
 
-def test_refused_wing_batch_step_fails(palace, config):
+def test_refused_wing_batch_step_fails(palace, config, palace_path, monkeypatch):
     from mempalace import service
 
+    # run_batch sets this itself; monkeypatch puts the old value back after.
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", palace_path)
     _refuse(config, ["forgepoint"])
     result = service.run_batch(
         {
+            "palace_path": palace_path,
             "wing": "forgepoint",
             "steps": [
                 {
@@ -263,3 +270,125 @@ def test_remine_of_a_rewinged_changed_session_stays_in_the_route(tmp_path, home,
     col = get_collection(palace_path, create=False)
     assert col.get(where={"wing": "forgepoint"}, include=[])["ids"] == []
     assert len(col.get(where={"wing": "sessions"}, include=[])["ids"]) >= len(first)
+
+
+# --- review findings (91b6e054) ---------------------------------------------------
+
+
+def test_a_sibling_project_sharing_the_prefix_name_is_not_routed(tmp_path, home):
+    code = tmp_path / "code"
+    routed = code / "forgepoint"
+    (routed / "sub").mkdir(parents=True)
+    other = code / "forgepoint-tools"
+    (other / ".git").mkdir(parents=True)
+    _set_routing(home, {"path_prefixes": [{"path_prefix": str(routed), "wing": "sessions"}]})
+    projects = tmp_path / ".claude" / "projects"
+
+    # With a cwd: the cwd decides, the folder name is never consulted.
+    with_cwd = _transcript(
+        tmp_path, other, folder=projects / wing_routing.claude_encode(str(other))
+    )
+    assert hooks_cli._wing_from_transcript_path(with_cwd) == "forgepoint-tools"
+
+    # Without a cwd: the sibling that exists owns its folder.
+    def bare(folder_path: Path) -> str:
+        folder_path.mkdir(parents=True, exist_ok=True)
+        t = folder_path / "s.jsonl"
+        t.write_text(json.dumps({"type": "queue-operation"}) + "\n", encoding="utf-8")
+        return str(t)
+
+    sibling = bare(projects / wing_routing.claude_encode(str(other)))
+    assert hooks_cli._wing_from_transcript_path(sibling) != "sessions"
+    inside = bare(projects / wing_routing.claude_encode(str(routed / "sub")))
+    assert hooks_cli._wing_from_transcript_path(inside) == "sessions"
+
+
+def test_the_refusal_follows_config_edits_without_a_restart(palace, config):
+    _refuse(config, ["forgepoint"])
+    assert palace.tool_add_drawer(wing="forgepoint", room="r", content="x")["success"] is False
+    data = json.loads(config._config_file.read_text(encoding="utf-8"))
+    data.pop("wing_routing")
+    config._config_file.write_text(json.dumps(data), encoding="utf-8")
+    assert palace.tool_add_drawer(wing="forgepoint", room="r", content="x")["success"]
+
+
+def test_mining_into_a_refused_wing_files_nothing(tmp_path, home, monkeypatch):
+    from mempalace import miner
+    from mempalace.convo_miner import mine_convos
+    from mempalace.palace import get_collection
+
+    monkeypatch.setenv("MEMPALACE_BACKEND", "sqlite_exact")
+    palace_path = str(tmp_path / "palace")
+    project = _fp_project(tmp_path)
+    (project / "notes.md").write_text("ForgePoint cabin design notes. " * 40, encoding="utf-8")
+    convos = tmp_path / "convos"
+    convos.mkdir()
+    (convos / "c.txt").write_text(
+        "> what ships on monday?\nThe cabin frames and the panels ship on monday.\n" * 5,
+        encoding="utf-8",
+    )
+    _set_routing(home, {"refused_wings": ["forgepoint"], "refused_to": "sessions"})
+
+    miner.mine(str(project), palace_path)  # wing from the folder name: forgepoint
+    miner.mine(str(project), palace_path, wing_override="ForgePoint")
+    mine_convos(str(convos), palace_path, wing="forgepoint")
+    try:
+        col = get_collection(palace_path, create=False)
+    except Exception:
+        return  # nothing was ever filed, so there is no collection
+    assert col.count() == 0
+
+
+def test_refused_wings_match_case_blind_and_without_the_wing_prefix(home):
+    _set_routing(home, {"refused_wings": ["forgepoint"]})
+    for variant in ("forgepoint", "ForgePoint", "wing_forgepoint", " FORGEPOINT "):
+        assert wing_routing.refused_write_error(variant), variant
+        assert wing_routing.route_hook_wing(variant) == "sessions"
+    assert wing_routing.refused_write_error("forgepoint-tools") is None
+
+
+def test_the_route_target_is_never_refused(home, capsys):
+    wing_routing._warned.clear()
+    _set_routing(home, {"refused_wings": ["forgepoint", "sessions"]})
+    assert wing_routing.route_hook_wing("forgepoint") == "sessions"
+    assert wing_routing.refused_write_error("sessions") is None
+    assert "not refused" in capsys.readouterr().err
+
+
+def test_the_longest_matching_prefix_wins(tmp_path, home):
+    outer = tmp_path / "data"
+    inner = outer / "renders"
+    (inner / "job").mkdir(parents=True)
+    _set_routing(
+        home,
+        {
+            "path_prefixes": [
+                {"path_prefix": str(outer), "wing": "sessions"},
+                {"path_prefix": str(inner), "wing": "renders-log"},
+            ]
+        },
+    )
+    assert wing_routing.route_hook_wing("x", paths=[str(inner / "job")]) == "renders-log"
+    assert wing_routing.route_hook_wing("x", paths=[str(outer)]) == "sessions"
+
+
+def test_a_diary_queued_before_the_rule_is_rerouted_not_failed(
+    palace, config, palace_path, monkeypatch
+):
+    from mempalace import service
+
+    monkeypatch.setattr(wing_routing, "_config_file", lambda: config._config_file)
+    monkeypatch.setenv("MEMPALACE_PALACE_PATH", palace_path)  # run_diary_write sets it
+    _refuse(config, ["forgepoint"])
+    result = service.run_diary_write(
+        {
+            "palace_path": palace_path,
+            "agent_name": "claude",
+            "entry": "checkpoint from before",
+            "wing": "forgepoint",
+        }
+    )
+    assert result["success"], result
+    col = palace._get_collection()
+    rows = col.get(where={"room": "diary"}, include=["metadatas"])["metadatas"]
+    assert [m["wing"] for m in rows] == ["sessions"]

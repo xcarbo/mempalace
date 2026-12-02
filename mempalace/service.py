@@ -445,13 +445,17 @@ def run_diary_write(payload: dict[str, Any]) -> dict[str, Any]:
 
     from .mcp_server import tool_diary_write
     from .palace import MineAlreadyRunning
+    from .wing_routing import route_hook_wing
 
+    # A diary queued before this palace set ``wing_routing`` still names the
+    # old wing: file it where the hook would now, never fail it (fork).
+    wing = route_hook_wing(payload.get("wing") or "") or ""
     try:
         result = tool_diary_write(
             agent_name=payload.get("agent_name") or "mempalace",
             entry=payload.get("entry") or "",
             topic=payload.get("topic") or "general",
-            wing=payload.get("wing") or "",
+            wing=wing,
         )
     except MineAlreadyRunning as exc:
         return _lock_refusal_result(exc)
