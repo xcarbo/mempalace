@@ -1674,7 +1674,31 @@ def _walk_up_project_root(cwd_norm: str) -> Optional[str]:
 
 
 def _wing_from_cwd(cwd: str) -> Optional[str]:
-    """Derive the project wing from an absolute working directory."""
+    """Derive the project wing from an absolute working directory.
+
+    A palace's ``wing_routing`` (mempalace/wing_routing.py) can re-route it:
+    a cwd, its project root or its main worktree root under a routed path
+    prefix, or a derived wing this palace refuses, files elsewhere. Without
+    the key this is exactly :func:`_derive_wing_from_cwd`.
+    """
+    from . import wing_routing
+
+    wing = _derive_wing_from_cwd(cwd)
+    routing = wing_routing.load()
+    if routing is None:
+        return wing
+    cwd_norm = cwd.replace("\\", "/").rstrip("/")
+    if not cwd_norm:
+        return wing
+    found = _walk_up_project_root(cwd_norm) or cwd_norm
+    project_root = _main_worktree_root(found) or found
+    return wing_routing.route_hook_wing(
+        wing, paths=(project_root, found, cwd_norm), routing=routing
+    )
+
+
+def _derive_wing_from_cwd(cwd: str) -> Optional[str]:
+    """The project wing for an absolute working directory, before any routing."""
     cwd_norm = cwd.replace("\\", "/").rstrip("/")
     if not cwd_norm:
         return None
@@ -1752,6 +1776,24 @@ def _wing_from_jsonl_cwd(transcript_path: str) -> Optional[str]:
 
 
 def _wing_from_transcript_path(transcript_path: str) -> str:
+    """The wing a transcript's diary and ingest file into.
+
+    :func:`_derive_wing_from_transcript_path`, then this palace's
+    ``wing_routing`` (the cwd route is applied inside :func:`_wing_from_cwd`;
+    here the encoded ``.claude/projects`` folder and refused wings).
+    """
+    from . import wing_routing
+
+    wing = _derive_wing_from_transcript_path(transcript_path)
+    routing = wing_routing.load()
+    if routing is None:
+        return wing
+    return (
+        wing_routing.route_hook_wing(wing, transcript_path=transcript_path, routing=routing) or wing
+    )
+
+
+def _derive_wing_from_transcript_path(transcript_path: str) -> str:
     """Derive a project wing name from a Claude Code transcript path.
 
     Strategy (in priority order):

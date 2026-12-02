@@ -3247,6 +3247,13 @@ def _build_chunk_rows(drawer_id: str, content: str, meta: dict, chunk_size: int)
     return chunk_ids, chunk_docs, chunk_metas
 
 
+def _refused_wing_error(wing) -> Optional[str]:
+    """This palace's ``wing_routing`` refusal for a write into ``wing`` (fork)."""
+    from .wing_routing import refused_write_error
+
+    return refused_write_error(wing, getattr(_config, "_file_config", None))
+
+
 def tool_add_drawer(
     wing: str, room: str, content: str, source_file: str = None, added_by: str = "mcp"
 ):
@@ -3272,6 +3279,9 @@ def tool_add_drawer(
         added_by = strip_lone_surrogates(added_by)
     except ValueError as e:
         return {"success": False, "error": str(e)}
+    refused = _refused_wing_error(wing)
+    if refused:
+        return {"success": False, "error": refused}
 
     col = _get_collection(create=True)
     if not col:
@@ -4134,6 +4144,9 @@ def _update_drawer_locked(drawer_id, content, wing, room, if_unchanged):
 
         old_meta = _safe_meta(record["metadata"])
         old_doc = record["content"]
+        refused = _refused_wing_error(old_meta.get("wing")) or _refused_wing_error(wing)
+        if refused:
+            return {"success": False, "error": refused}
 
         if if_unchanged is not None:
             expected = str(if_unchanged).strip().lower()
@@ -4567,6 +4580,9 @@ def tool_diary_write(agent_name: str, entry: str, topic: str = "general", wing: 
         wing = sanitize_name(wing)
     else:
         wing = f"wing_{agent_name.replace(' ', '_')}"
+    refused = _refused_wing_error(wing)
+    if refused:
+        return {"success": False, "error": refused}
     room = "diary"
     col = _get_collection(create=True)
     if not col:

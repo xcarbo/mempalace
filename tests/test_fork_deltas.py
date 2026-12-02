@@ -1191,3 +1191,51 @@ def test_search_answers_two_lists_curated_first(tmp_path, monkeypatch):
         "one-pass path; each list joins the whole FTS match set (unscoped search "
         "p50 ~425 ms instead of ~200 ms on the Mini palace)"
     )
+
+
+def test_wing_routing_routes_hooks_and_refuses_writes_only_when_set(tmp_path, monkeypatch):
+    """Fork delta: per-palace ``wing_routing`` (mempalace/wing_routing.py).
+
+    The Mini keeps Mini-side ForgePoint sessions under ``sessions``, never
+    ``forgepoint`` (fcore is ForgePoint's one source). A merge that takes
+    upstream's ``hooks_cli`` wing derivation drops the routing silently: every
+    resumed re-winged session goes back into ``forgepoint`` and the retired
+    wing grows again. With the key absent the derivation must be unchanged
+    (fcore, xcore and bcore never set it).
+    """
+    import json
+
+    from mempalace import wing_routing
+
+    home = tmp_path / "home"
+    (home / ".mempalace").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    project = tmp_path / "code" / "forgepoint"
+    (project / ".git").mkdir(parents=True)
+    (project / ".palace-wing").write_text("forgepoint\n", encoding="utf-8")
+    transcript = tmp_path / "s.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "cwd": str(project)}) + "\n", encoding="utf-8"
+    )
+
+    wing_routing._cache.clear()
+    assert hooks_cli._ingest_wing(str(transcript)) == "forgepoint", (
+        "FORK DELTA BROKEN: with no wing_routing key the derivation changed"
+    )
+    (home / ".mempalace" / "config.json").write_text(
+        json.dumps({"wing_routing": {"refused_wings": ["forgepoint"], "refused_to": "sessions"}}),
+        encoding="utf-8",
+    )
+    wing_routing._cache.clear()
+    assert hooks_cli._ingest_wing(str(transcript)) == "sessions", (
+        "FORK DELTA REVERTED: hooks no longer route a refused wing (wing_routing)"
+    )
+    assert hooks_cli._wing_from_cwd(str(project)) == "sessions"
+    assert wing_routing.refused_write_error("forgepoint"), (
+        "FORK DELTA REVERTED: writes into a refused wing are no longer refused"
+    )
+    src = inspect.getsource(__import__("mempalace.mcp_server", fromlist=["x"]))
+    for tool in ("def tool_add_drawer", "def _update_drawer_locked", "def tool_diary_write"):
+        body = src.split(tool, 1)[1].split("\ndef ", 1)[0]
+        assert "_refused_wing_error(" in body, f"FORK DELTA REVERTED: {tool} lost the refusal"
+    wing_routing._cache.clear()
