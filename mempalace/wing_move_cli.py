@@ -165,7 +165,9 @@ def cmd_wing_move(args) -> None:
 
     action = getattr(args, "wing_move_action", None)
     if action is None:
-        print("usage: mempalace wing-move {export,import,verify,retire} ...", file=sys.stderr)
+        print(
+            "usage: mempalace wing-move {export,import,verify,rewing,retire} ...", file=sys.stderr
+        )
         sys.exit(2)
     palace = _palace_path(args)
     try:
@@ -340,14 +342,25 @@ def _retire(args, palace, wm) -> None:
 
 
 def _read_presence(path: str, wm) -> list[tuple[str, str]]:
-    out = []
+    """id<TAB>expect per line; ``#`` lines and a first ``id`` header skipped; ids once."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    first = True
     with open(path, encoding="utf-8") as f:
-        for n, line in enumerate(f):
-            cols = line.rstrip("\r\n").split("\t")
-            if not cols[0] or line.startswith("#") or (n == 0 and cols[0] == "id"):
+        for lineno, line in enumerate(f, 1):
+            line = line.rstrip("\r\n")
+            if not line.strip() or line.startswith("#"):
                 continue
-            if len(cols) < 2:
-                raise wm.WingMoveError(f"{path}: short row {cols}")
+            cols = [c.strip() for c in line.split("\t")]
+            if first and cols[0] == "id":
+                first = False
+                continue
+            first = False
+            if len(cols) < 2 or not cols[0] or not cols[1]:
+                raise wm.WingMoveError(f"{path}:{lineno}: want id<TAB>expect")
+            if cols[0] in seen:
+                raise wm.WingMoveError(f"{path}:{lineno}: id {cols[0]} listed twice")
+            seen.add(cols[0])
             out.append((cols[0], cols[1]))
     return out
 
@@ -380,6 +393,11 @@ def _rewing(args, palace, wm) -> None:
     print(
         f"  kg triples naming these rows {report['kg_triples_naming_rows']}, "
         f"of them belongs_to wing_{report['from']}: {report['kg_belongs_to_old_wing']} (left in place)"
+    )
+    print(
+        f"  closets indexing these sources: {report['closets_for_these_sources']}; "
+        f"moved sessions whose file is still on disk: {report['sessions_still_on_disk']} "
+        "(a change to one is re-mined into the wing its path derives; block that first)"
     )
     print(f"  pins naming these rows: {len(report['pins'])}")
     for pin in report["pins"]:

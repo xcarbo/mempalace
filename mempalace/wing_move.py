@@ -306,6 +306,11 @@ def _check_whole_parents(inner, selection: list[tuple[str, str, str]], rows: dic
     A stitched read joins every chunk of a parent, so moving some chunks (or
     putting them in sets that import differently) leaves a cut-off drawer.
     """
+    bad_names = sorted({s for _, s, _ in selection if s.startswith("presence:")})
+    if bad_names:
+        raise WingMoveError(
+            f"set names may not start with 'presence:' (verify uses it): {bad_names}"
+        )
     set_of = {doc_id: set_name for doc_id, set_name, _ in selection}
     parents = sorted({p for p in (logical_parent(r["metadatas"]) for r in rows.values()) if p})
     split: list[str] = []
@@ -324,9 +329,12 @@ def _check_whole_parents(inner, selection: list[tuple[str, str, str]], rows: dic
         )
 
 
-def _write_presence(inner, out: Path, presence, ids: set[str], wing, expected_sha) -> Counter:
-    """Write ``presence.jsonl``: id, text sha256 and expectation, no text."""
-    presence_counts: Counter = Counter()
+def _presence_records(inner, presence, ids: set[str], wing, expected_sha) -> list[dict]:
+    """Validate the presence list and compute each row's sha256 (nothing written)."""
+    seen: set[str] = set()
+    dupes = [i for i, _ in presence if i in seen or seen.add(i)]
+    if dupes:
+        raise WingMoveError(f"{len(dupes)} presence id(s) listed twice (first: {dupes[:5]})")
     overlap = {i for i, _ in presence} & ids
     if overlap:
         raise WingMoveError(
@@ -350,18 +358,24 @@ def _write_presence(inner, out: Path, presence, ids: set[str], wing, expected_sh
         raise WingMoveError(
             f"{len(p_wrong)} presence id(s) not in wing {wing} (first: {p_wrong[:5]})"
         )
-    with open(out / (PRESENCE_FILE + ".tmp"), "w", encoding="utf-8") as f:
-        for doc_id, expect in presence:
-            sha = text_sha256(p_rows[doc_id]["documents"] or "")
-            if expected_sha is not None and expected_sha.get(doc_id) not in (None, sha):
-                raise WingMoveError(f"presence row {doc_id} differs from the expected sha")
-            presence_counts[expect] += 1
-            f.write(
-                json.dumps({"id": doc_id, "sha256": sha, "expect": expect}, sort_keys=True) + "\n"
-            )
-    (out / (PRESENCE_FILE + ".tmp")).rename(out / PRESENCE_FILE)
+    records = []
+    for doc_id, expect in presence:
+        sha = text_sha256(p_rows[doc_id]["documents"] or "")
+        if expected_sha is not None and expected_sha.get(doc_id) not in (None, sha):
+            raise WingMoveError(f"presence row {doc_id} differs from the expected sha")
+        records.append({"id": doc_id, "sha256": sha, "expect": expect})
+    return records
 
-    return presence_counts
+
+def _write_presence_file(out: Path, records: list[dict]) -> Counter:
+    """Write ``presence.jsonl``: id, text sha256 and expectation, no text."""
+    counts: Counter = Counter()
+    with open(out / (PRESENCE_FILE + ".tmp"), "w", encoding="utf-8") as f:
+        for record in records:
+            counts[record["expect"]] += 1
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+    (out / (PRESENCE_FILE + ".tmp")).rename(out / PRESENCE_FILE)
+    return counts
 
 
 def export_rows(
@@ -401,6 +415,10 @@ def export_rows(
             f"{len(missing)} selected id(s) are not in the palace (first: {missing[:5]})"
         )
     _check_whole_parents(inner, selection, rows)
+    # Presence is validated before anything is written, so a bad list leaves no files.
+    presence_records = (
+        _presence_records(inner, presence, set(ids), wing, expected_sha) if presence else []
+    )
 
     sets: dict[str, dict] = {}
     by_set: Counter = Counter()
@@ -487,11 +505,7 @@ def export_rows(
                 f.write(json.dumps({"table": "triples", "row": triple}, sort_keys=True) + "\n")
         (out / (KG_FILE + ".tmp")).rename(out / KG_FILE)
 
-    presence_counts = (
-        _write_presence(inner, out, presence, set(ids), wing, expected_sha)
-        if presence
-        else Counter()
-    )
+    presence_counts = _write_presence_file(out, presence_records) if presence else Counter()
 
     stitched: dict[str, dict] = {}
     if stitch_groups:
@@ -1051,6 +1065,8 @@ def _verify_presence(inner, export_dir, manifest, per_set, problems) -> None:
     if not info.get("file"):
         return
     path = Path(export_dir) / info["file"]
+    if not path.exists():
+        raise WingMoveError(f"{path} is missing; the manifest names it")
     if _file_sha256(path) != manifest.get("presence_file_sha256"):
         raise WingMoveError(f"{path} does not match the manifest digest")
     items = [json.loads(line) for line in open(path, encoding="utf-8")]
@@ -1301,6 +1317,125 @@ def retire_wing(
 # ---------------------------------------------------------------------------
 
 
+def _meta(live: dict, doc_id: str) -> dict:
+    return live[doc_id]["metadatas"] or {}
+
+
+def _transcript_source(meta: dict) -> Optional[str]:
+    if meta.get("ingest_mode") in TRANSCRIPT_MODES and meta.get("source_file"):
+        return str(meta["source_file"])
+    return None
+
+
+def _rewing_splits(
+    inner, wing: str, live: dict, wanted: set[str], batch_ids: list[str]
+) -> list[str]:
+    """Drawers and sessions in ``batch_ids`` that still have unlisted rows in ``wing``."""
+    out: list[str] = []
+    parents = sorted({p for p in (logical_parent(_meta(live, i)) for i in batch_ids) if p})
+    for parent in parents:
+        got = inner.get(
+            where={"$and": [{"wing": wing}, {"$or": [{key: parent} for key in PARENT_KEYS]}]},
+            include=[],
+        )
+        left = [i for i in got.get("ids") or [] if i not in wanted]
+        if left:
+            out.append(f"drawer {parent}: {len(left)} chunk(s) not listed")
+    sources = sorted({s for s in (_transcript_source(_meta(live, i)) for i in batch_ids) if s})
+    for src in sources:
+        got = inner.get(where={"$and": [{"wing": wing}, {"source_file": src}]}, include=[])
+        left = [i for i in got.get("ids") or [] if i not in wanted]
+        if left:
+            out.append(f"session {os.path.basename(src)}: {len(left)} row(s) not listed")
+    return out
+
+
+def _closets_for_sources(palace_path: str, wing: str, sources: list[str]) -> int:
+    """Closets in ``wing`` indexing any of ``sources`` (0 when there is no closets collection)."""
+    from .backends.base import CollectionNotInitializedError
+
+    try:
+        _, closets = _open_inner(palace_path, read_only=True, collection_name="mempalace_closets")
+    except (WingMoveError, CollectionNotInitializedError):
+        return 0
+    count = 0
+    for chunk in _chunked(sources, 200):
+        clause = (
+            {"$or": [{"source_file": s} for s in chunk]}
+            if len(chunk) > 1
+            else {"source_file": chunk[0]}
+        )
+        got = closets.get(where={"$and": [{"wing": wing}, clause]}, include=[])
+        count += len(got.get("ids") or [])
+    return count
+
+
+def _group_batches(todo: list[str], live: dict, size: int) -> list[list[str]]:
+    """Batches of about ``size`` ids that never cut a drawer or a session."""
+    groups: dict[str, list[str]] = defaultdict(list)
+    for i in todo:
+        meta = _meta(live, i)
+        src = _transcript_source(meta)
+        key = f"session:{src}" if src else f"drawer:{logical_parent(meta) or i}"
+        groups[key].append(i)
+    batches: list[list[str]] = []
+    current: list[str] = []
+    for members in groups.values():
+        if current and len(current) + len(members) > max(1, size):
+            batches.append(current)
+            current = []
+        current.extend(members)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _rewing_write(
+    palace_path, inner, wing, to_wing, live, wanted, batches, pause_s, progress
+) -> int:
+    from .palace import MineAlreadyRunning, mine_palace_lock, short_writer_lock_wait_seconds
+
+    lock_wait = short_writer_lock_wait_seconds()
+    moved = 0
+    for number, chunk in enumerate(batches, 1):
+        attempt = 0
+        while True:
+            try:
+                with mine_palace_lock(palace_path, wait_seconds=lock_wait):
+                    # Re-check under the lock: a row mined into one of these
+                    # groups since the plan would be left behind in the old wing.
+                    late = _rewing_splits(inner, wing, live, wanted, chunk)
+                    if late:
+                        raise WingMoveError(
+                            f"rows arrived in {len(late)} group(s) since the plan ({late[:3]}); "
+                            f"stopped at batch {number}/{len(batches)} with {moved} moved, "
+                            "whole groups only. Re-plan the id list and re-run."
+                        )
+                    got = inner.get(ids=chunk, include=["metadatas"])
+                    move_ids, move_metas = [], []
+                    for i, m in zip(got.get("ids") or [], got.get("metadatas") or []):
+                        if (m or {}).get("wing") == wing:
+                            move_ids.append(i)
+                            move_metas.append({**(m or {}), "wing": to_wing})
+                    if move_ids:
+                        inner.update(ids=move_ids, metadatas=move_metas)
+                break
+            except MineAlreadyRunning:
+                attempt += 1
+                if attempt > _LOCK_RETRIES:
+                    raise WingMoveError(
+                        f"palace busy at batch {number}/{len(batches)}; {moved} moved "
+                        "(whole groups only). Re-run to continue."
+                    ) from None
+                time.sleep(min(30.0, 2.0 * attempt))
+        moved += len(move_ids)
+        if progress and (number % 10 == 0 or number == len(batches)):
+            progress(f"batch {number}/{len(batches)}: {moved} moved")
+        if pause_s > 0 and number < len(batches):
+            time.sleep(pause_s)
+    return moved
+
+
 def rewing_rows(
     palace_path: str,
     wing: str,
@@ -1318,12 +1453,16 @@ def rewing_rows(
 
     Only the ``wing`` field changes: id, text, vector and every other metadata
     field stay. Refuses a target wing that holds no rows (never creates one), a
-    chunked drawer or a transcript session that would be split across wings, and
-    an id that is in neither wing. Rows already in ``to_wing`` count as done, so
-    a stopped run can be re-run.
+    chunked drawer or a transcript session that would be split across wings
+    (checked again under the lock for each batch, and batches never cut one),
+    closets indexing the moved sources (not carried), and an id in neither wing.
+    Rows already in ``to_wing`` count as done, so a stopped run can be re-run.
+
+    It does not change how a source is mined: a moved session whose file still
+    exists goes back to the wing its path derives the next time that file
+    changes and is re-mined. The report counts those sessions.
     """
     from .knowledge_graph import DEFAULT_KG_PATH
-    from .palace import MineAlreadyRunning, mine_palace_lock, short_writer_lock_wait_seconds
 
     if wing == to_wing:
         raise WingMoveError("--to is the same wing")
@@ -1334,109 +1473,58 @@ def rewing_rows(
         raise WingMoveError(f"wing {to_wing} holds no rows; rewing never creates a wing")
     live = _get_rows(inner, ids, ["metadatas"])
     absent = [i for i in ids if i not in live]
-    elsewhere = [
-        i
-        for i in ids
-        if i in live and (live[i]["metadatas"] or {}).get("wing") not in (wing, to_wing)
-    ]
+    elsewhere = [i for i in ids if i in live and _meta(live, i).get("wing") not in (wing, to_wing)]
     if absent or elsewhere:
         raise WingMoveError(
             f"{len(absent)} id(s) not in the palace (first: {absent[:5]}), "
             f"{len(elsewhere)} in another wing (first: {elsewhere[:5]})"
         )
-    todo = [i for i in ids if (live[i]["metadatas"] or {}).get("wing") == wing]
-    done_before = len(ids) - len(todo)
+    todo = [i for i in ids if _meta(live, i).get("wing") == wing]
     wanted = set(ids)
-
-    # Never split a chunked drawer or a transcript session across wings.
-    split: list[str] = []
-    parents = sorted({p for p in (logical_parent(live[i]["metadatas"]) for i in todo) if p})
-    for parent in parents:
-        got = inner.get(
-            where={"$and": [{"wing": wing}, {"$or": [{key: parent} for key in PARENT_KEYS]}]},
-            include=[],
-        )
-        left = [i for i in got.get("ids") or [] if i not in wanted]
-        if left:
-            split.append(f"drawer {parent}: {len(left)} chunk(s) not listed")
-    sources = sorted(
-        {
-            (live[i]["metadatas"] or {}).get("source_file")
-            for i in todo
-            if (live[i]["metadatas"] or {}).get("ingest_mode") in TRANSCRIPT_MODES
-        }
-        - {None, ""}
-    )
-    for src in sources:
-        got = inner.get(where={"$and": [{"wing": wing}, {"source_file": src}]}, include=[])
-        left = [i for i in got.get("ids") or [] if i not in wanted]
-        if left:
-            split.append(f"session {os.path.basename(src)}: {len(left)} row(s) not listed")
+    split = _rewing_splits(inner, wing, live, wanted, todo)
     if split:
         raise WingMoveError(f"{len(split)} drawer(s)/session(s) would be split: {split[:3]}")
-
-    metas = [live[i]["metadatas"] or {} for i in todo]
-    rooms = Counter(str(m.get("room") or "") for m in metas)
-    modes = Counter(str(m.get("ingest_mode") or "none") for m in metas)
+    sources = sorted({s for s in (_transcript_source(_meta(live, i)) for i in todo) if s})
+    all_sources = sorted({str(_meta(live, i).get("source_file") or "") for i in todo} - {""})
+    closet_count = _closets_for_sources(palace_path, wing, all_sources)
     kg = kg_path or DEFAULT_KG_PATH
-    kg_naming = 0
-    kg_belongs = 0
-    if os.path.exists(kg):
-        triples, _ = _kg_rows(kg, set(todo))
-        kg_naming = len(triples)
-        kg_belongs = sum(1 for t in triples if t.get("object") == _kg_entity_id(f"wing_{wing}"))
+    triples = _kg_rows(kg, set(todo))[0] if os.path.exists(kg) else []
     config_dir = Path(palace_path).parent
-    pins = _pins_naming(
-        Path(pins_path or (config_dir / "hooks" / "pinned-drawers.json")), set(todo), "\x00"
-    )
     report = {
         "palace": palace_path,
         "from": wing,
         "to": to_wing,
         "dry_run": not yes,
         "rows": len(todo),
-        "already_moved": done_before,
-        "by_room": dict(sorted(rooms.items())),
-        "by_ingest_mode": dict(sorted(modes.items())),
+        "already_moved": len(ids) - len(todo),
+        "by_room": dict(
+            sorted(Counter(str(_meta(live, i).get("room") or "") for i in todo).items())
+        ),
+        "by_ingest_mode": dict(
+            sorted(Counter(str(_meta(live, i).get("ingest_mode") or "none") for i in todo).items())
+        ),
         "sessions": len(sources),
-        "chunked_drawers": len(parents),
-        "kg_triples_naming_rows": kg_naming,
-        "kg_belongs_to_old_wing": kg_belongs,
-        "pins": pins,
+        "sessions_still_on_disk": sum(1 for src in sources if os.path.exists(src)),
+        "chunked_drawers": len({p for p in (logical_parent(_meta(live, i)) for i in todo) if p}),
+        "closets_for_these_sources": closet_count,
+        "kg_triples_naming_rows": len(triples),
+        "kg_belongs_to_old_wing": sum(
+            1 for t in triples if t.get("object") == _kg_entity_id(f"wing_{wing}")
+        ),
+        "pins": _pins_naming(
+            Path(pins_path or (config_dir / "hooks" / "pinned-drawers.json")), set(todo), "\x00"
+        ),
         "moved": 0,
     }
     if not yes:
         return report
-    lock_wait = short_writer_lock_wait_seconds()
-    moved = 0
-    batches = list(_chunked(todo, max(1, batch_rows)))
-    for number, chunk in enumerate(batches, 1):
-        attempt = 0
-        while True:
-            try:
-                with mine_palace_lock(palace_path, wait_seconds=lock_wait):
-                    got = inner.get(ids=chunk, include=["metadatas"])
-                    move_ids, move_metas = [], []
-                    for i, m in zip(got.get("ids") or [], got.get("metadatas") or []):
-                        if (m or {}).get("wing") == wing:
-                            new = dict(m or {})
-                            new["wing"] = to_wing
-                            move_ids.append(i)
-                            move_metas.append(new)
-                    if move_ids:
-                        inner.update(ids=move_ids, metadatas=move_metas)
-                break
-            except MineAlreadyRunning:
-                attempt += 1
-                if attempt > _LOCK_RETRIES:
-                    raise WingMoveError(
-                        f"palace busy at batch {number}/{len(batches)}; {moved} moved. Re-run to continue."
-                    ) from None
-                time.sleep(min(30.0, 2.0 * attempt))
-        moved += len(move_ids)
-        if progress and (number % 10 == 0 or number == len(batches)):
-            progress(f"batch {number}/{len(batches)}: {moved} moved")
-        if pause_s > 0 and number < len(batches):
-            time.sleep(pause_s)
-    report["moved"] = moved
+    if closet_count:
+        raise WingMoveError(
+            f"{closet_count} closet(s) index these rows' sources in wing {wing}; "
+            "rewing does not carry closets. Rebuild or move them first."
+        )
+    batches = _group_batches(todo, live, batch_rows)
+    report["moved"] = _rewing_write(
+        palace_path, inner, wing, to_wing, live, wanted, batches, pause_s, progress
+    )
     return report

@@ -678,3 +678,116 @@ def test_rewing_then_retire_empties_the_wing_by_two_routes(tmp_path):
     assert sorted(col.get(where={"wing": "sessions"}, include=[])["ids"]) == sorted(
         stay + ["drawer_sessions_seed"]
     )
+
+
+# --- second review (2026-12-02) ------------------------------------------------
+
+
+def test_rewing_batches_never_cut_a_session():
+    live = {
+        f"r{n}": {"metadatas": {"ingest_mode": "convos", "source_file": "/x/a.jsonl"}}
+        for n in range(3)
+    }
+    live["d"] = {"metadatas": {"room": "decisions"}}
+    batches = wm._group_batches(["r0", "r1", "r2", "d"], live, 1)
+    assert batches == [["r0", "r1", "r2"], ["d"]]
+
+
+def test_rewing_stops_when_a_row_arrives_during_the_run(tmp_path, monkeypatch):
+    src = _palace(tmp_path, "src")
+    col = _seed_transcripts(src)
+    real = wm._group_batches
+
+    def batches_then_mine(todo, live, size):
+        col.upsert(
+            ids=["drawer_t_a_late"],
+            documents=["a late exchange"],
+            metadatas=[
+                {
+                    "wing": "fp",
+                    "room": "technical",
+                    "ingest_mode": "convos",
+                    "source_file": "/x/a.jsonl",
+                }
+            ],
+        )
+        return real(todo, live, size)
+
+    monkeypatch.setattr(wm, "_group_batches", batches_then_mine)
+    with pytest.raises(wm.WingMoveError, match="rows arrived"):
+        wm.rewing_rows(
+            src,
+            "fp",
+            "sessions",
+            ["drawer_t_a_0", "drawer_t_a_1"],
+            yes=True,
+            pause_s=0,
+            pins_path=str(tmp_path / "n"),
+        )
+    got = get_collection(src, create=False).get(ids=["drawer_t_a_0"], include=["metadatas"])
+    assert got["metadatas"][0]["wing"] == "fp"
+
+
+def test_rewing_reports_closets_and_files_on_disk_and_refuses_closets(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_transcripts(src)
+    get_collection(src, collection_name="mempalace_closets", create=True).upsert(
+        ids=["closet_a"],
+        documents=["index"],
+        metadatas=[{"wing": "fp", "source_file": "/x/a.jsonl"}],
+    )
+    ids = ["drawer_t_a_0", "drawer_t_a_1"]
+    dry = wm.rewing_rows(src, "fp", "sessions", ids, pins_path=str(tmp_path / "n"))
+    assert dry["closets_for_these_sources"] == 1 and dry["sessions_still_on_disk"] == 0
+    with pytest.raises(wm.WingMoveError, match="closet"):
+        wm.rewing_rows(src, "fp", "sessions", ids, yes=True, pins_path=str(tmp_path / "n"))
+
+
+def test_bad_presence_leaves_no_files_and_names_are_checked(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    move = [("drawer_fp_decisions_one", "curated", "import")]
+    with pytest.raises(wm.WingMoveError, match="not in the palace"):
+        wm.export_rows(src, move, str(tmp_path / "a"), presence=[("nope", "same")])
+    assert not any((tmp_path / "a").iterdir())
+    with pytest.raises(wm.WingMoveError, match="listed twice"):
+        wm.export_rows(
+            src,
+            move,
+            str(tmp_path / "b"),
+            presence=[
+                ("drawer_sessions_technical_0", "same"),
+                ("drawer_sessions_technical_0", "same"),
+            ],
+        )
+    with pytest.raises(wm.WingMoveError, match="presence:"):
+        wm.export_rows(
+            src, [("drawer_fp_decisions_one", "presence:x", "import")], str(tmp_path / "c")
+        )
+
+
+def test_verify_says_so_when_the_presence_file_is_missing(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    wm.export_rows(
+        src,
+        [("drawer_fp_decisions_one", "curated", "import")],
+        str(tmp_path / "exp"),
+        presence=[("drawer_sessions_technical_0", "same")],
+    )
+    get_collection(dst, create=True)
+    (tmp_path / "exp" / "presence.jsonl").unlink()
+    with pytest.raises(wm.WingMoveError, match="missing"):
+        wm.verify_rows(dst, str(tmp_path / "exp"))
+
+
+def test_presence_file_parsing(tmp_path):
+    from mempalace.wing_move_cli import _read_presence
+
+    path = tmp_path / "p.tsv"
+    path.write_text("# made by a script\nid\texpect\na\tsame \n\nb\tfcore-newer\n")
+    assert _read_presence(str(path), wm) == [("a", "same"), ("b", "fcore-newer")]
+    path.write_text("a\tsame\na\tsame\n")
+    with pytest.raises(wm.WingMoveError, match="twice"):
+        _read_presence(str(path), wm)
