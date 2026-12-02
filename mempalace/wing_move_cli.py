@@ -58,6 +58,12 @@ def register(sub):
         default=[],
         help="Also write each logical drawer of this set as one stitched text file (repeatable)",
     )
+    p_exp.add_argument(
+        "--presence",
+        default=None,
+        help="TSV id<TAB>expect (same|fcore-newer|text-anywhere): rows that do not move because the "
+        "target should already hold them; only ids and sha256 are written, for verify",
+    )
     p_exp.add_argument("--json", action="store_true", help="Print the manifest as JSON")
 
     p_imp = action.add_parser("import", help="Add an export's absent rows to this palace")
@@ -95,6 +101,19 @@ def register(sub):
         "--problems-file", default=None, help="Write every missing/different id here"
     )
     p_ver.add_argument("--json", action="store_true", help="Print the report as JSON")
+
+    p_rw = action.add_parser(
+        "rewing", help="Move listed rows out of a wing into an existing one (dry-run unless --yes)"
+    )
+    p_rw.add_argument("--wing", required=True, help="The wing the rows are in now")
+    p_rw.add_argument("--to", required=True, help="An existing wing (never created)")
+    p_rw.add_argument("--ids-file", required=True, help="TSV, first column id")
+    p_rw.add_argument("--yes", action="store_true", help="Move for real")
+    p_rw.add_argument("--batch", type=int, default=500)
+    p_rw.add_argument("--pause", type=float, default=0.25)
+    p_rw.add_argument("--kg", default=None)
+    p_rw.add_argument("--pins", default=None)
+    p_rw.add_argument("--json", action="store_true")
 
     p_ret = action.add_parser("retire", help="Remove a wing (dry-run unless --yes)")
     p_ret.add_argument("--wing", required=True)
@@ -158,6 +177,8 @@ def cmd_wing_move(args) -> None:
             _verify(args, palace, wm)
         elif action == "retire":
             _retire(args, palace, wm)
+        elif action == "rewing":
+            _rewing(args, palace, wm)
     except wm.WingMoveError as exc:
         print(f"mempalace wing-move {action}: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -182,6 +203,7 @@ def _export(args, palace, wm) -> None:
         expected_sha=expected,
         kg_path=kg,
         stitch_sets=args.stitch,
+        presence=_read_presence(args.presence, wm) if args.presence else None,
         progress=_say,
     )
     if args.json:
@@ -200,6 +222,8 @@ def _export(args, palace, wm) -> None:
             f"not in expected list {sc['not_in_expected']}"
         )
     print(f"kg: {manifest['kg']['triples']} triples, {manifest['kg']['entities']} entities")
+    if manifest["presence"]["rows"]:
+        print(f"presence (ids + sha only): {manifest['presence']['by_expect']}")
     for info in manifest["stitched"].values():
         print(f"stitched: {info['file']} ({info['chunks']} chunks)")
 
@@ -313,3 +337,50 @@ def _retire(args, palace, wm) -> None:
         f"text changed since {b['text_changed_since_backup']}, in backup but gone {b['in_backup_not_live']} "
         f"-> {'covers the wing' if b['covers_wing'] else 'DOES NOT cover the wing'}"
     )
+
+
+def _read_presence(path: str, wm) -> list[tuple[str, str]]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f):
+            cols = line.rstrip("\r\n").split("\t")
+            if not cols[0] or line.startswith("#") or (n == 0 and cols[0] == "id"):
+                continue
+            if len(cols) < 2:
+                raise wm.WingMoveError(f"{path}: short row {cols}")
+            out.append((cols[0], cols[1]))
+    return out
+
+
+def _rewing(args, palace, wm) -> None:
+    ids = [i for i, _, _ in wm.read_selection(args.ids_file)]
+    report = wm.rewing_rows(
+        palace,
+        args.wing,
+        args.to,
+        ids,
+        yes=args.yes,
+        batch_rows=args.batch,
+        pause_s=args.pause,
+        kg_path=_kg_path(args, palace),
+        pins_path=args.pins,
+        progress=_say,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return
+    head = "DRY RUN, nothing moved" if report["dry_run"] else f"moved {report['moved']}"
+    print(f"rewing {report['from']} -> {report['to']} in {report['palace']}: {head}")
+    print(
+        f"  rows {report['rows']} (already in {report['to']}: {report['already_moved']}); "
+        f"sessions {report['sessions']}, chunked drawers {report['chunked_drawers']}"
+    )
+    print("  by room:", json.dumps(report["by_room"]))
+    print("  by ingest_mode:", json.dumps(report["by_ingest_mode"]))
+    print(
+        f"  kg triples naming these rows {report['kg_triples_naming_rows']}, "
+        f"of them belongs_to wing_{report['from']}: {report['kg_belongs_to_old_wing']} (left in place)"
+    )
+    print(f"  pins naming these rows: {len(report['pins'])}")
+    for pin in report["pins"]:
+        print(f"    {pin}")

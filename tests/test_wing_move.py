@@ -531,3 +531,150 @@ def test_cli_with_palace_flag_uses_that_palaces_kg(tmp_path, monkeypatch):
     conn = sqlite3.connect(tmp_path / "dst" / "knowledge_graph.sqlite3")
     assert conn.execute("SELECT COUNT(*) FROM triples").fetchone()[0] == 1
     conn.close()
+
+
+# --- addendum 1: presence check and rewing -------------------------------------
+
+
+def test_presence_rows_ship_no_text_and_gate_verify(tmp_path):
+    src = _palace(tmp_path, "src")
+    dst = _palace(tmp_path, "dst")
+    _seed_source(src)
+    move = [("drawer_fp_decisions_one", "curated", "import")]
+    presence = [
+        ("drawer_sessions_technical_0", "same"),
+        ("drawer_sessions_technical_1", "fcore-newer"),
+        ("drawer_sessions_technical_2", "text-anywhere"),
+        ("drawer_sessions_technical_3", "same"),
+    ]
+    manifest = wm.export_rows(src, move, str(tmp_path / "exp"), wing="fp", presence=presence)
+    assert manifest["presence"]["rows"] == 4
+    text = (tmp_path / "exp" / "presence.jsonl").read_text()
+    assert "shipping manifest" not in text  # ids and sha only
+    d = get_collection(dst, create=True)
+    d.upsert(
+        ids=["drawer_sessions_technical_0", "drawer_sessions_technical_1", "other_id"],
+        documents=[
+            "transcript exchange 0: we discussed the shipping manifest.",
+            "a newer version on the target",
+            "transcript exchange 2: we discussed the shipping manifest.",
+        ],
+        metadatas=[{"wing": "fp", "room": "technical"}] * 3,
+    )
+    wm.import_rows(dst, str(tmp_path / "exp"), pause_s=0)
+    report = wm.verify_rows(dst, str(tmp_path / "exp"))
+    assert report["sets"]["presence:same"]["same"] == 1
+    assert report["sets"]["presence:same"]["missing"] == 1
+    assert report["sets"]["presence:fcore-newer"]["same"] == 1
+    assert report["sets"]["presence:text-anywhere"]["same"] == 1
+    assert report["gate"]["missing"] == 1 and not report["gate"]["pass"]
+    d.upsert(
+        ids=["drawer_sessions_technical_3"],
+        documents=["transcript exchange 3: we discussed the shipping manifest."],
+        metadatas=[{"wing": "fp", "room": "technical"}],
+    )
+    assert wm.verify_rows(dst, str(tmp_path / "exp"))["gate"]["pass"]
+
+
+def test_presence_and_move_cannot_overlap(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_source(src)
+    with pytest.raises(wm.WingMoveError, match="both move and are presence-checked"):
+        wm.export_rows(
+            src,
+            [("drawer_fp_decisions_one", "c", "import")],
+            str(tmp_path / "exp"),
+            presence=[("drawer_fp_decisions_one", "same")],
+        )
+
+
+def _seed_transcripts(path):
+    from mempalace.palace import NORMALIZE_VERSION
+
+    col = get_collection(path, create=True)
+    ids, docs, metas = [], [], []
+    for s in ("a", "b"):
+        for n in range(2):
+            ids.append(f"drawer_t_{s}_{n}")
+            docs.append(f"session {s} exchange {n}")
+            metas.append(
+                {
+                    "wing": "fp",
+                    "room": "technical",
+                    "ingest_mode": "convos",
+                    "extract_mode": "exchange",
+                    "normalize_version": NORMALIZE_VERSION,
+                    "source_file": f"/x/{s}.jsonl",
+                    "chunk_index": n,
+                    "added_by": "mempalace",
+                }
+            )
+    ids.append("drawer_sessions_seed")
+    docs.append("an old leftover transcript")
+    metas.append({"wing": "sessions", "room": "technical", "ingest_mode": "convos"})
+    col.upsert(ids=ids, documents=docs, metadatas=metas)
+    return col
+
+
+def test_rewing_moves_only_the_wing_field_and_keeps_mined_state(tmp_path):
+    from mempalace.palace import file_already_mined
+
+    src = _palace(tmp_path, "src")
+    _seed_transcripts(src)
+    col = levels.unwrap_collection(get_collection(src, create=False))
+    before = col.get(ids=["drawer_t_a_0", "drawer_t_a_1"], include=["documents", "metadatas"])
+    mined_before = file_already_mined(col, "/x/a.jsonl", extract_mode="exchange")
+    assert mined_before is True  # a mined session; it must stay mined after the move
+
+    ids = ["drawer_t_a_0", "drawer_t_a_1"]
+    dry = wm.rewing_rows(src, "fp", "sessions", ids, pins_path=str(tmp_path / "none.json"))
+    assert dry["dry_run"] and dry["rows"] == 2 and dry["sessions"] == 1
+    assert col.get(ids=ids, include=["metadatas"])["metadatas"][0]["wing"] == "fp"
+
+    done = wm.rewing_rows(
+        src, "fp", "sessions", ids, yes=True, pause_s=0, pins_path=str(tmp_path / "none.json")
+    )
+    assert done["moved"] == 2
+    after = col.get(ids=ids, include=["documents", "metadatas"])
+    assert after["documents"] == before["documents"]
+    for old, new in zip(before["metadatas"], after["metadatas"]):
+        assert new["wing"] == "sessions"
+        assert {k: v for k, v in new.items() if k != "wing"} == {
+            k: v for k, v in old.items() if k != "wing"
+        }
+    assert file_already_mined(col, "/x/a.jsonl", extract_mode="exchange") == mined_before
+
+    again = wm.rewing_rows(
+        src, "fp", "sessions", ids, yes=True, pause_s=0, pins_path=str(tmp_path / "none.json")
+    )
+    assert again["moved"] == 0 and again["already_moved"] == 2
+
+
+def test_rewing_refuses_a_new_wing_and_a_split_session(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_transcripts(src)
+    with pytest.raises(wm.WingMoveError, match="never creates a wing"):
+        wm.rewing_rows(src, "fp", "archive-new", ["drawer_t_a_0", "drawer_t_a_1"])
+    with pytest.raises(wm.WingMoveError, match="would be split"):
+        wm.rewing_rows(src, "fp", "sessions", ["drawer_t_a_0"])
+    with pytest.raises(wm.WingMoveError, match="another wing"):
+        wm.rewing_rows(src, "other", "sessions", ["drawer_t_a_0", "drawer_t_a_1"])
+
+
+def test_rewing_then_retire_empties_the_wing_by_two_routes(tmp_path):
+    src = _palace(tmp_path, "src")
+    _seed_transcripts(src)
+    stay = ["drawer_t_a_0", "drawer_t_a_1"]
+    wm.rewing_rows(
+        src, "fp", "sessions", stay, yes=True, pause_s=0, pins_path=str(tmp_path / "n.json")
+    )
+    _backup(src, tmp_path / "bk")
+    done = wm.retire_wing(
+        src, "fp", str(tmp_path / "bk"), yes=True, pause_s=0, pins_path=str(tmp_path / "n.json")
+    )
+    assert done["deleted"] == 2
+    col = get_collection(src, create=False)
+    assert col.get(where={"wing": "fp"}, include=[])["ids"] == []
+    assert sorted(col.get(where={"wing": "sessions"}, include=[])["ids"]) == sorted(
+        stay + ["drawer_sessions_seed"]
+    )

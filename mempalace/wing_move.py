@@ -22,6 +22,10 @@ move. Four steps, each a ``mempalace wing-move`` subcommand:
 * **verify** (target palace, read-only): for every exported row, same id and
   same sha / missing / different, per set. The gate passes only when every
   row of every ``import`` set is the same.
+* **rewing** (source palace): rows that must not move (they hold another
+  project's material) leave the wing for an existing one, keeping id, text,
+  vector and every other metadata field. Dry-run by default; whole drawers and
+  whole transcript sessions only.
 * **retire** (source palace): removes the wing, dry-run by default. It refuses
   unless a backup export of the whole wing matches the wing as it is now, id
   for id and sha for sha, so a row filed after the backup stops it; each
@@ -52,6 +56,12 @@ from typing import Callable, Iterable, Iterator, Optional
 FORMAT = "mempalace-wing-move/1"
 ROWS_FILE = "rows.jsonl"
 KG_FILE = "kg.jsonl"
+PRESENCE_FILE = "presence.jsonl"
+# What a presence row must find on the target (ids + sha only, no text shipped):
+#   same          the id with the same text
+#   fcore-newer   the id, any text (the target holds a newer version)
+#   text-anywhere the id with the same text, or the same text under any id
+PRESENCE_EXPECT = ("same", "fcore-newer", "text-anywhere")
 MANIFEST_FILE = "manifest.json"
 STITCHED_DIR = "stitched"
 
@@ -314,6 +324,46 @@ def _check_whole_parents(inner, selection: list[tuple[str, str, str]], rows: dic
         )
 
 
+def _write_presence(inner, out: Path, presence, ids: set[str], wing, expected_sha) -> Counter:
+    """Write ``presence.jsonl``: id, text sha256 and expectation, no text."""
+    presence_counts: Counter = Counter()
+    overlap = {i for i, _ in presence} & ids
+    if overlap:
+        raise WingMoveError(
+            f"{len(overlap)} id(s) both move and are presence-checked: {sorted(overlap)[:5]}"
+        )
+    bad = [e for _, e in presence if e not in PRESENCE_EXPECT]
+    if bad:
+        raise WingMoveError(f"unknown presence expectation(s): {sorted(set(bad))}")
+    p_rows = _get_rows(inner, [i for i, _ in presence], ["documents", "metadatas"])
+    p_missing = [i for i, _ in presence if i not in p_rows]
+    if p_missing:
+        raise WingMoveError(
+            f"{len(p_missing)} presence id(s) not in the palace (first: {p_missing[:5]})"
+        )
+    p_wrong = [
+        i
+        for i, _ in presence
+        if wing is not None and (p_rows[i]["metadatas"] or {}).get("wing") != wing
+    ]
+    if p_wrong:
+        raise WingMoveError(
+            f"{len(p_wrong)} presence id(s) not in wing {wing} (first: {p_wrong[:5]})"
+        )
+    with open(out / (PRESENCE_FILE + ".tmp"), "w", encoding="utf-8") as f:
+        for doc_id, expect in presence:
+            sha = text_sha256(p_rows[doc_id]["documents"] or "")
+            if expected_sha is not None and expected_sha.get(doc_id) not in (None, sha):
+                raise WingMoveError(f"presence row {doc_id} differs from the expected sha")
+            presence_counts[expect] += 1
+            f.write(
+                json.dumps({"id": doc_id, "sha256": sha, "expect": expect}, sort_keys=True) + "\n"
+            )
+    (out / (PRESENCE_FILE + ".tmp")).rename(out / PRESENCE_FILE)
+
+    return presence_counts
+
+
 def export_rows(
     palace_path: str,
     selection: list[tuple[str, str, str]],
@@ -323,9 +373,15 @@ def export_rows(
     expected_sha: Optional[dict[str, str]] = None,
     kg_path: Optional[str] = None,
     stitch_sets: Iterable[str] = (),
+    presence: Optional[list[tuple[str, str]]] = None,
     progress: Optional[Callable[[str], None]] = None,
 ) -> dict:
-    """Write the selected rows verbatim to ``out_dir``. Read-only on ``palace_path``."""
+    """Write the selected rows verbatim to ``out_dir``. Read-only on ``palace_path``.
+
+    ``presence`` is ``(id, expect)`` for rows that do NOT move because the target
+    should already hold them: only their id and text sha256 are written, so verify
+    can prove they are there before the source copy is retired.
+    """
     from .replica import REPLICA_FILENAME
 
     out = Path(out_dir)
@@ -431,6 +487,12 @@ def export_rows(
                 f.write(json.dumps({"table": "triples", "row": triple}, sort_keys=True) + "\n")
         (out / (KG_FILE + ".tmp")).rename(out / KG_FILE)
 
+    presence_counts = (
+        _write_presence(inner, out, presence, set(ids), wing, expected_sha)
+        if presence
+        else Counter()
+    )
+
     stitched: dict[str, dict] = {}
     if stitch_groups:
         sdir = out / STITCHED_DIR
@@ -486,9 +548,16 @@ def export_rows(
             "entities": len(kg_entities),
         },
         "stitched": stitched,
+        "presence": {
+            "file": PRESENCE_FILE if presence else None,
+            "rows": sum(presence_counts.values()),
+            "by_expect": dict(sorted(presence_counts.items())),
+        },
     }
     if kg_path:
         manifest["kg_file_sha256"] = _file_sha256(out / KG_FILE)
+    if presence:
+        manifest["presence_file_sha256"] = _file_sha256(out / PRESENCE_FILE)
     (out / (MANIFEST_FILE + ".tmp")).write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -930,7 +999,12 @@ def verify_rows(palace_path: str, export_dir: str) -> dict:
         per_set[row["set"]][status] += 1
         if status != "same":
             problems[row["set"]].append(f"{status}\t{row['id']}")
-    gated = [s for s in per_set if _disposition(manifest, s) in GATED_DISPOSITIONS]
+    _verify_presence(inner, export_dir, manifest, per_set, problems)
+    gated = [
+        s
+        for s in per_set
+        if s.startswith("presence:") or _disposition(manifest, s) in GATED_DISPOSITIONS
+    ]
     gate_missing = sum(per_set[s]["missing"] for s in gated)
     gate_different = sum(per_set[s]["different"] for s in gated)
     keys = ("same", "missing", "different", "metadata_differs", "vector_differs")
@@ -938,7 +1012,12 @@ def verify_rows(palace_path: str, export_dir: str) -> dict:
         "palace": palace_path,
         "export": str(export_dir),
         "sets": {
-            s: {"disposition": _disposition(manifest, s), **{k: per_set[s][k] for k in keys}}
+            s: {
+                "disposition": "presence"
+                if s.startswith("presence:")
+                else _disposition(manifest, s),
+                **{k: per_set[s][k] for k in keys},
+            }
             for s in sorted(per_set)
         },
         "gate": {
@@ -950,6 +1029,54 @@ def verify_rows(palace_path: str, export_dir: str) -> dict:
         },
         "problems": {s: v for s, v in problems.items()},
     }
+
+
+def _all_text_shas(inner) -> set[str]:
+    """sha256 of every document in the target (paged, read-only)."""
+    out: set[str] = set()
+    offset = 0
+    page = 2000
+    while True:
+        got = inner.get(include=["documents"], limit=page, offset=offset)
+        docs = got.get("documents") or []
+        out.update(text_sha256(d or "") for d in docs)
+        if len(got.get("ids") or []) < page:
+            return out
+        offset += page
+
+
+def _verify_presence(inner, export_dir, manifest, per_set, problems) -> None:
+    """Check the ids+sha rows an export did not carry: the target must hold them."""
+    info = manifest.get("presence") or {}
+    if not info.get("file"):
+        return
+    path = Path(export_dir) / info["file"]
+    if _file_sha256(path) != manifest.get("presence_file_sha256"):
+        raise WingMoveError(f"{path} does not match the manifest digest")
+    items = [json.loads(line) for line in open(path, encoding="utf-8")]
+    stored = _get_rows(inner, [i["id"] for i in items], ["documents"])
+    everywhere: Optional[set[str]] = None
+    for item in items:
+        target = stored.get(item["id"])
+        got_sha = text_sha256(target["documents"] or "") if target is not None else None
+        expect = item["expect"]
+        if expect == "fcore-newer":
+            status = "same" if target is not None else "missing"
+        elif got_sha == item["sha256"]:
+            status = "same"
+        elif expect == "text-anywhere":
+            if everywhere is None:
+                everywhere = _all_text_shas(inner)
+            if item["sha256"] in everywhere:
+                status = "same"
+            else:
+                status = "missing" if target is None else "different"
+        else:
+            status = "missing" if target is None else "different"
+        name = f"presence:{expect}"
+        per_set[name][status] += 1
+        if status != "same":
+            problems[name].append(f"{status}\t{item['id']}")
 
 
 # ---------------------------------------------------------------------------
@@ -1167,3 +1294,149 @@ def retire_wing(
             time.sleep(pause_s)
     plan["deleted"] = deleted
     return plan
+
+
+# ---------------------------------------------------------------------------
+# rewing (rows that stay on the source, moved out of the wing)
+# ---------------------------------------------------------------------------
+
+
+def rewing_rows(
+    palace_path: str,
+    wing: str,
+    to_wing: str,
+    ids: list[str],
+    *,
+    yes: bool = False,
+    batch_rows: int = 500,
+    pause_s: float = DEFAULT_PAUSE_S,
+    kg_path: Optional[str] = None,
+    pins_path: Optional[str] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> dict:
+    """Move ``ids`` from ``wing`` to the existing wing ``to_wing``. Dry-run unless ``yes``.
+
+    Only the ``wing`` field changes: id, text, vector and every other metadata
+    field stay. Refuses a target wing that holds no rows (never creates one), a
+    chunked drawer or a transcript session that would be split across wings, and
+    an id that is in neither wing. Rows already in ``to_wing`` count as done, so
+    a stopped run can be re-run.
+    """
+    from .knowledge_graph import DEFAULT_KG_PATH
+    from .palace import MineAlreadyRunning, mine_palace_lock, short_writer_lock_wait_seconds
+
+    if wing == to_wing:
+        raise WingMoveError("--to is the same wing")
+    if len(set(ids)) != len(ids):
+        raise WingMoveError("an id is listed twice")
+    _, inner = _open_inner(palace_path, read_only=not yes)
+    if not (inner.get(where={"wing": to_wing}, include=[], limit=1).get("ids") or []):
+        raise WingMoveError(f"wing {to_wing} holds no rows; rewing never creates a wing")
+    live = _get_rows(inner, ids, ["metadatas"])
+    absent = [i for i in ids if i not in live]
+    elsewhere = [
+        i
+        for i in ids
+        if i in live and (live[i]["metadatas"] or {}).get("wing") not in (wing, to_wing)
+    ]
+    if absent or elsewhere:
+        raise WingMoveError(
+            f"{len(absent)} id(s) not in the palace (first: {absent[:5]}), "
+            f"{len(elsewhere)} in another wing (first: {elsewhere[:5]})"
+        )
+    todo = [i for i in ids if (live[i]["metadatas"] or {}).get("wing") == wing]
+    done_before = len(ids) - len(todo)
+    wanted = set(ids)
+
+    # Never split a chunked drawer or a transcript session across wings.
+    split: list[str] = []
+    parents = sorted({p for p in (logical_parent(live[i]["metadatas"]) for i in todo) if p})
+    for parent in parents:
+        got = inner.get(
+            where={"$and": [{"wing": wing}, {"$or": [{key: parent} for key in PARENT_KEYS]}]},
+            include=[],
+        )
+        left = [i for i in got.get("ids") or [] if i not in wanted]
+        if left:
+            split.append(f"drawer {parent}: {len(left)} chunk(s) not listed")
+    sources = sorted(
+        {
+            (live[i]["metadatas"] or {}).get("source_file")
+            for i in todo
+            if (live[i]["metadatas"] or {}).get("ingest_mode") in TRANSCRIPT_MODES
+        }
+        - {None, ""}
+    )
+    for src in sources:
+        got = inner.get(where={"$and": [{"wing": wing}, {"source_file": src}]}, include=[])
+        left = [i for i in got.get("ids") or [] if i not in wanted]
+        if left:
+            split.append(f"session {os.path.basename(src)}: {len(left)} row(s) not listed")
+    if split:
+        raise WingMoveError(f"{len(split)} drawer(s)/session(s) would be split: {split[:3]}")
+
+    metas = [live[i]["metadatas"] or {} for i in todo]
+    rooms = Counter(str(m.get("room") or "") for m in metas)
+    modes = Counter(str(m.get("ingest_mode") or "none") for m in metas)
+    kg = kg_path or DEFAULT_KG_PATH
+    kg_naming = 0
+    kg_belongs = 0
+    if os.path.exists(kg):
+        triples, _ = _kg_rows(kg, set(todo))
+        kg_naming = len(triples)
+        kg_belongs = sum(1 for t in triples if t.get("object") == _kg_entity_id(f"wing_{wing}"))
+    config_dir = Path(palace_path).parent
+    pins = _pins_naming(
+        Path(pins_path or (config_dir / "hooks" / "pinned-drawers.json")), set(todo), "\x00"
+    )
+    report = {
+        "palace": palace_path,
+        "from": wing,
+        "to": to_wing,
+        "dry_run": not yes,
+        "rows": len(todo),
+        "already_moved": done_before,
+        "by_room": dict(sorted(rooms.items())),
+        "by_ingest_mode": dict(sorted(modes.items())),
+        "sessions": len(sources),
+        "chunked_drawers": len(parents),
+        "kg_triples_naming_rows": kg_naming,
+        "kg_belongs_to_old_wing": kg_belongs,
+        "pins": pins,
+        "moved": 0,
+    }
+    if not yes:
+        return report
+    lock_wait = short_writer_lock_wait_seconds()
+    moved = 0
+    batches = list(_chunked(todo, max(1, batch_rows)))
+    for number, chunk in enumerate(batches, 1):
+        attempt = 0
+        while True:
+            try:
+                with mine_palace_lock(palace_path, wait_seconds=lock_wait):
+                    got = inner.get(ids=chunk, include=["metadatas"])
+                    move_ids, move_metas = [], []
+                    for i, m in zip(got.get("ids") or [], got.get("metadatas") or []):
+                        if (m or {}).get("wing") == wing:
+                            new = dict(m or {})
+                            new["wing"] = to_wing
+                            move_ids.append(i)
+                            move_metas.append(new)
+                    if move_ids:
+                        inner.update(ids=move_ids, metadatas=move_metas)
+                break
+            except MineAlreadyRunning:
+                attempt += 1
+                if attempt > _LOCK_RETRIES:
+                    raise WingMoveError(
+                        f"palace busy at batch {number}/{len(batches)}; {moved} moved. Re-run to continue."
+                    ) from None
+                time.sleep(min(30.0, 2.0 * attempt))
+        moved += len(move_ids)
+        if progress and (number % 10 == 0 or number == len(batches)):
+            progress(f"batch {number}/{len(batches)}: {moved} moved")
+        if pause_s > 0 and number < len(batches):
+            time.sleep(pause_s)
+    report["moved"] = moved
+    return report
